@@ -1357,8 +1357,8 @@ def estoque_setorial_admin_ngi(cfg):
     renderizar_banner(cfg["titulo"], cfg["subtitulo"])
     aba_admin = option_menu(
         menu_title=None,
-        options=["Itens Disponíveis", "Cadastrar Item", "Gerenciar Categorias", "Registro de Entrada", "Registro de Saída", "Histórico de Movimentação", "Editar / Excluir Item"],
-        icons=["box-seam", "plus-circle", "tags", "arrow-down-circle", "arrow-up-circle", "journal-text", "pencil-square"],
+        options=["Itens Disponíveis", "Fazer Solicitação", "Cadastrar Item", "Gerenciar Categorias", "Registro de Entrada", "Registro de Saída", "Histórico de Movimentação", "Editar / Excluir Item"],
+        icons=["box-seam", "cart-plus", "plus-circle", "tags", "arrow-down-circle", "arrow-up-circle", "journal-text", "pencil-square"],
         orientation="horizontal",
         styles=ESTILO_MENU_HORIZONTAL
     )
@@ -1376,6 +1376,14 @@ def estoque_setorial_admin_ngi(cfg):
             df_display_brig = df_raw_brig.rename(columns={"codigo": "Código", "item": "Item", "quantidade": "Quantidade", "categoria": "Categoria", "valor_unitario": "Valor Unitário"})
             df_display_brig["Valor Unitário"] = df_display_brig["Valor Unitário"].map("R$ {:.2f}".format)
             st.dataframe(df_display_brig, use_container_width=True, hide_index=True)
+
+    # ---------------------------------------------------------------
+    # FAZER SOLICITAÇÃO (administrador pedindo do estoque setorial,
+    # mesmo fluxo de aprovação do usuário da coordenação)
+    # ---------------------------------------------------------------
+    elif aba_admin == "Fazer Solicitação":
+        st.caption("Sua solicitação seguirá o fluxo normal de aprovação, como qualquer outra.")
+        estoque_setorial_usuario_ngi(cfg, embutido=True)
 
     # ---------------------------------------------------------------
     # ABA 2: CADASTRAR ITEM
@@ -1582,16 +1590,19 @@ def estoque_setorial_admin_ngi(cfg):
                     st.rerun()
 
 
-def estoque_setorial_usuario_ngi(cfg):
-    """Tela do usuário da coordenação dona do estoque: consulta e pedido."""
+def estoque_setorial_usuario_ngi(cfg, embutido=False):
+    """Tela do usuário da coordenação dona do estoque: consulta e pedido.
+    embutido=True: usada dentro da tela do administrador (aba "Fazer Solicitação"),
+    sem o banner e sem a trava de coordenação."""
     T_PROD, T_MOV, T_CAT = cfg["tabelas"]
     CARRINHO = f"carrinho_{cfg['chave']}"
     MSG_SUCESSO = f"msg_sucesso_{cfg['chave']}"
     cursor = conn.cursor()
-    if (st.session_state.get("COORDENACAO_USUARIO_LOGADO") or "").strip().upper() != cfg["coordenacao"]:
+    if not embutido and (st.session_state.get("COORDENACAO_USUARIO_LOGADO") or "").strip().upper() != cfg["coordenacao"]:
         st.error(f"Acesso restrito à coordenação {cfg['coordenacao']}.")
     else:
-        renderizar_banner(cfg["titulo"], cfg["subtitulo"])
+        if not embutido:
+            renderizar_banner(cfg["titulo"], cfg["subtitulo"])
 
         if st.session_state.get(MSG_SUCESSO):
             st.success("Sua solicitação foi encaminhada com sucesso!")
