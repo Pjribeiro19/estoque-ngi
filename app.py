@@ -1054,10 +1054,13 @@ def detalhes_solicitacao_ngi(sol, conn):
     data = converter_para_horario_br(sol['data_solicitacao']).strftime('%d/%m/%Y às %H:%M') if pd.notna(sol['data_solicitacao']) else '—'
     st.markdown(f'<div class="ngi-req-id"><strong>{int(sol["id"])}</strong><span class="ngi-req-pending">Pendente</span></div><div class="ngi-req-person">{esc(sol["solicitante_nome"])}</div><div class="ngi-req-meta">Coordenação: {esc(sol["coordenacao"])}<br>Solicitado em {data}<br>{esc(sol["solicitante_email"])}</div><div class="ngi-req-divider"></div><div class="ngi-req-item-label">{tipo_solicitacao_visual(sol)} solicitado</div><div class="ngi-req-item">{esc(sol["item_nome"])}</div>', unsafe_allow_html=True)
     saldo = None
+    rotulo_saldo = 'Disponível em estoque'
     cursor_saldo = conn.cursor()
     try:
         if sol['tipo'] == 'EMPRESTIMO':
-            cursor_saldo.execute('SELECT quantidade_disponivel FROM emprestimo_itens WHERE id = %s;', (int(sol['referencia_codigo']),))
+            # Empréstimo: o que importa é o período pedido, não o dia de hoje.
+            cursor_saldo.execute('SELECT quantidade_total FROM emprestimo_itens WHERE id = %s;', (int(sol['referencia_codigo']),))
+            rotulo_saldo = 'Disponível no período'
         else:
             tabela = {'BRIGADA':'produtos_brigada','PESQUISA':'produtos_pesquisa','LIVROS':'produtos_livros'}.get(sol.get('origem_estoque'),'produtos')
             cursor_saldo.execute(f'SELECT quantidade FROM {tabela} WHERE codigo = %s;', (sol['referencia_codigo'],))
@@ -1065,10 +1068,13 @@ def detalhes_solicitacao_ngi(sol, conn):
         if registro is not None:saldo = registro[0]
     finally:
         cursor_saldo.close()
+    if sol['tipo'] == 'EMPRESTIMO' and saldo is not None and pd.notna(sol['data_prevista']):
+        inicio_sol = sol['data_retirada'] if pd.notna(sol['data_retirada']) else date.today()
+        saldo = disponivel_no_periodo_ngi(sol['referencia_codigo'], saldo, inicio_sol, sol['data_prevista'])
     quantidade = int(sol['quantidade'])
     quantidade_txt = f'{quantidade} unidade' + ('s' if quantidade != 1 else '')
     saldo_txt = f'{int(saldo)} unidade' + ('s' if int(saldo) != 1 else '') if saldo is not None else 'Item não encontrado'
-    st.markdown(f'<div class="ngi-req-amounts"><div class="ngi-req-amount"><small>Quantidade solicitada</small><strong>{quantidade_txt}</strong></div><div class="ngi-req-amount"><small>Disponível em estoque</small><strong>{saldo_txt}</strong></div></div>', unsafe_allow_html=True)
+    st.markdown(f'<div class="ngi-req-amounts"><div class="ngi-req-amount"><small>Quantidade solicitada</small><strong>{quantidade_txt}</strong></div><div class="ngi-req-amount"><small>{rotulo_saldo}</small><strong>{saldo_txt}</strong></div></div>', unsafe_allow_html=True)
     if sol['tipo'] == 'EMPRESTIMO':
         ret = sol['data_retirada'].strftime('%d/%m/%Y') if pd.notna(sol['data_retirada']) else '—'
         dev = sol['data_prevista'].strftime('%d/%m/%Y') if pd.notna(sol['data_prevista']) else '—'
@@ -1101,6 +1107,276 @@ def foto_solicitacao_ngi(sol, conn):
         if registro and registro[0]:st.image(bytes(registro[0]),width=150)
     finally:
         cursor_foto.close()
+
+
+# =============================================================================
+# EMPRÉSTIMOS POR DATA (RESERVA)
+# =============================================================================
+# Um empréstimo aprovado ocupa o item só no período dele (retirada até a
+# devolução prevista). Assim, um item emprestado até o dia 13 aparece
+# disponível para quem pede a partir do dia 14 - igual à reserva de salas.
+# "quantidade_disponivel" passa a significar "disponível HOJE" e é
+# recalculada a partir dos empréstimos em aberto.
+SQL_DISPONIVEL_HOJE_NGI = """
+    GREATEST(0, ei.quantidade_total - COALESCE((
+        SELECT SUM(r.quantidade) FROM emprestimo_registros r
+        WHERE r.item_id = ei.id AND r.status = 'EMPRESTADO' AND r.data_retirada <= %(hoje)s
+    ), 0))
+"""
+
+
+def atualizar_disponivel_emprestimos_ngi(cursor_emp):
+    """Recalcula o "disponível hoje" de todos os itens. Não confirma a gravação:
+    quem chama decide (pode fazer parte de uma operação maior)."""
+    cursor_emp.execute(
+        f"UPDATE emprestimo_itens ei SET quantidade_disponivel = {SQL_DISPONIVEL_HOJE_NGI} "
+        f"WHERE ei.quantidade_disponivel IS DISTINCT FROM {SQL_DISPONIVEL_HOJE_NGI};",
+        {"hoje": date.today()})
+    return cursor_emp.rowcount
+
+
+def sincronizar_disponivel_emprestimos_ngi():
+    """Usado ao abrir as telas de empréstimo: quando chega o dia da retirada de
+    uma reserva, o item deixa de aparecer como disponível hoje (e vice-versa)."""
+    try:
+        with conn.cursor() as cursor_sinc:
+            alterados = atualizar_disponivel_emprestimos_ngi(cursor_sinc)
+        if alterados:
+            conn.commit()
+        else:
+            conn.rollback()
+    except Exception as erro_sinc:
+        conn.rollback()
+        print(f"[EMPRESTIMOS] Não foi possível recalcular a disponibilidade: {erro_sinc}")
+
+
+def ocupacao_emprestimos_ngi(data_ini, data_fim):
+    """Maior quantidade de cada item ocupada AO MESMO TEMPO entre data_ini e
+    data_fim, considerando os empréstimos aprovados ainda não devolvidos.
+    Empréstimo atrasado continua ocupando o item até hoje (ainda não voltou)."""
+    hoje = date.today()
+    with conn.cursor() as cursor_oc:
+        cursor_oc.execute("""
+            SELECT item_id, quantidade, data_retirada, data_prevista FROM emprestimo_registros
+            WHERE status = 'EMPRESTADO' AND data_retirada <= %s AND GREATEST(data_prevista, %s) >= %s;
+        """, (data_fim, hoje, data_ini))
+        registros = cursor_oc.fetchall()
+    eventos_por_item = {}
+    for item_id, quantidade, retirada, prevista in registros:
+        inicio = max(retirada, data_ini)
+        fim = min(max(prevista, hoje), data_fim)
+        eventos = eventos_por_item.setdefault(item_id, [])
+        eventos.append((inicio, int(quantidade)))
+        eventos.append((fim + timedelta(days=1), -int(quantidade)))
+    ocupacao = {}
+    for item_id, eventos in eventos_por_item.items():
+        atual = pico = 0
+        for _, variacao in sorted(eventos):   # no mesmo dia, a saída (negativa) vem antes
+            atual += variacao
+            pico = max(pico, atual)
+        ocupacao[item_id] = pico
+    return ocupacao
+
+
+def disponivel_no_periodo_ngi(item_id, quantidade_total, data_ini, data_fim):
+    return max(0, int(quantidade_total) - ocupacao_emprestimos_ngi(data_ini, data_fim).get(int(item_id), 0))
+
+
+def itens_disponiveis_periodo_ngi(df_itens, data_ini, data_fim):
+    """Acrescenta a coluna 'disponivel_periodo' (precisa de 'id' e 'quantidade_total')."""
+    df = df_itens.copy()
+    ocupacao = ocupacao_emprestimos_ngi(data_ini, data_fim)
+    df["disponivel_periodo"] = [max(0, int(t) - ocupacao.get(int(i), 0)) for i, t in zip(df["id"], df["quantidade_total"])]
+    return df
+
+
+def conferir_carrinho_emprestimo_ngi(carrinho, data_ini, data_fim):
+    """Confere o carrinho no período escolhido. Devolve a lista de problemas."""
+    with conn.cursor() as cursor_cf:
+        cursor_cf.execute("SELECT id, quantidade_total FROM emprestimo_itens;")
+        totais = dict(cursor_cf.fetchall())
+    ocupacao = ocupacao_emprestimos_ngi(data_ini, data_fim)
+    problemas = []
+    for item in carrinho:
+        item_id = int(item["item_id"])
+        livre = max(0, int(totais.get(item_id, 0)) - ocupacao.get(item_id, 0))
+        if int(item["quantidade"]) > livre:
+            problemas.append(f'"{item["item"]}": pedido {int(item["quantidade"])}, disponível no período {livre}')
+    return problemas
+
+
+def texto_periodo_ngi(inicio, fim):
+    if inicio == fim:
+        return inicio.strftime("%d/%m/%Y")
+    return f"{inicio.strftime('%d/%m/%Y')} a {fim.strftime('%d/%m/%Y')}"
+
+
+def painel_agenda_emprestimos_ngi(df_itens, chave):
+    """Agenda de um item (como a reserva de salas): mostra os dias já ocupados."""
+    if df_itens.empty:
+        return
+    with st.container(border=True):
+        st.markdown('<div class="ngi-stock-heading"><h3>Agenda dos itens</h3>'
+                    '<p>Veja os dias em que o item já está reservado ou em uso antes de escolher o seu período.</p></div>',
+                    unsafe_allow_html=True)
+        itens = df_itens.reset_index(drop=True)
+        opcao = st.selectbox("Item:", itens.index, key=f"agenda_emp_{chave}",
+                             format_func=lambda x: f"{itens.loc[x, 'item']} (total no acervo: {int(itens.loc[x, 'quantidade_total'])})")
+        item_id = int(itens.loc[opcao, "id"])
+        hoje = date.today()
+        with conn.cursor() as cursor_ag:
+            cursor_ag.execute("""
+                SELECT data_retirada, data_prevista, quantidade, coordenacao, 'APROVADO' FROM emprestimo_registros
+                WHERE item_id = %s AND status = 'EMPRESTADO'
+                UNION ALL
+                SELECT COALESCE(data_retirada, data_solicitacao::date), data_prevista, quantidade, coordenacao, 'PENDENTE'
+                FROM solicitacoes_almoxarifado
+                WHERE tipo = 'EMPRESTIMO' AND status = 'PENDENTE' AND referencia_codigo = %s AND data_prevista >= %s
+                ORDER BY 1, 2;
+            """, (item_id, str(item_id), hoje))
+            linhas = cursor_ag.fetchall()
+        if not linhas:
+            st.success("Nenhuma reserva para este item. Ele está livre em qualquer data.")
+            return
+        registros = []
+        for retirada, prevista, quantidade, coordenacao, tipo in linhas:
+            if tipo == "PENDENTE":
+                situacao = "Aguardando aprovação"
+            elif prevista < hoje:
+                situacao = "Em uso (devolução atrasada)"
+            elif retirada <= hoje:
+                situacao = "Em uso"
+            else:
+                situacao = "Reservado"
+            registros.append({"Período": texto_periodo_ngi(retirada, prevista), "Qtd": int(quantidade),
+                              "Coordenação": coordenacao or "-", "Situação": situacao})
+        st.dataframe(pd.DataFrame(registros), use_container_width=True, hide_index=True)
+        st.caption("Fora desses períodos o item está livre. Pedidos \"Aguardando aprovação\" ainda não ocupam o item. "
+                   "Um item atrasado só fica livre depois que a devolução for registrada.")
+
+
+# =============================================================================
+# DEVOLUÇÃO DE SOBRA DE MATERIAL (produtos que voltam ao almoxarifado)
+# =============================================================================
+ORIGENS_ESTOQUE_NGI = {
+    # origem: (tabela do estoque, tabela de movimentação, coluna do nome na movimentação, rótulo)
+    "GERAL": ("produtos", "movimentacoes", "item", "Almoxarifado geral"),
+    "BRIGADA": ("produtos_brigada", "movimentacoes_brigada", "item", "Brigada"),
+    "PESQUISA": ("produtos_pesquisa", "movimentacoes_pesquisa", "item", "Pesquisa"),
+    "LIVROS": ("produtos_livros", "movimentacoes_livros", "titulo", "Livros e Produtos"),
+}
+
+
+def registro_devolucao_material_ngi():
+    """Quem é responsável pelo almoxarifado registra a parte do material que
+    voltou. O saldo volta para o estoque e o histórico guarda a devolução."""
+    st.caption("Use quando a pessoa devolve ao almoxarifado o que sobrou de um material retirado. "
+               "A quantidade volta para o estoque e fica registrada como \"Devolução\" no histórico.")
+    if st.session_state.pop("msg_devolucao_material", None):
+        st.success(st.session_state.pop("msg_devolucao_material_texto", "Devolução registrada!"))
+
+    modo = st.radio("Origem da retirada", ["Vinculada a uma solicitação aprovada", "Saída registrada manualmente (sem solicitação)"],
+                    horizontal=True, key="devolucao_material_modo")
+
+    if modo.startswith("Vinculada"):
+        df_aprov = pd.read_sql_query("""
+            SELECT id, referencia_codigo, item_nome, quantidade, COALESCE(quantidade_devolvida, 0) AS devolvida,
+                   solicitante_nome, coordenacao, data_decisao, COALESCE(origem_estoque, 'GERAL') AS origem
+            FROM solicitacoes_almoxarifado
+            WHERE tipo = 'MATERIAL' AND status = 'APROVADA' AND quantidade > COALESCE(quantidade_devolvida, 0)
+            ORDER BY data_decisao DESC NULLS LAST, id DESC;
+        """, conn)
+        if df_aprov.empty:
+            st.info("Nenhuma solicitação de material aprovada com saldo a devolver.")
+            return
+
+        def rotulo(x):
+            s = df_aprov.loc[x]
+            quando = converter_para_horario_br(s["data_decisao"]).strftime("%d/%m/%Y") if pd.notna(s["data_decisao"]) else "-"
+            origem = ORIGENS_ESTOQUE_NGI.get(s["origem"], ORIGENS_ESTOQUE_NGI["GERAL"])[3]
+            extra = f", já devolvido {int(s['devolvida'])}" if int(s["devolvida"]) else ""
+            return (f"Nº {int(s['id'])} · {s['item_nome']} · {s['solicitante_nome']} ({s['coordenacao'] or '-'}) · "
+                    f"aprovado em {quando} · entregue {int(s['quantidade'])}{extra} · {origem}")
+
+        opcao = st.selectbox("Solicitação (digite para buscar pelo nº, item ou nome):", df_aprov.index, format_func=rotulo,
+                             key="devolucao_material_sol")
+        sol = df_aprov.loc[opcao]
+        restante = int(sol["quantidade"]) - int(sol["devolvida"])
+        with st.form("form_devolucao_material", clear_on_submit=True):
+            col_d1, col_d2, col_d3 = st.columns(3)
+            qtd_dev = col_d1.number_input(f"Quantidade devolvida (máx. {restante}):", min_value=1, max_value=restante, value=1, step=1)
+            quem_dev = col_d2.text_input("Quem está devolvendo:", value=str(sol["solicitante_nome"]))
+            data_dev = col_d3.date_input("Data da devolução:", value=date.today(), format="DD/MM/YYYY")
+            enviar = st.form_submit_button("Registrar devolução", type="primary")
+        if enviar:
+            if not quem_dev.strip():
+                st.error("Informe quem está devolvendo.")
+                return
+            tab_estoque, tab_mov, col_nome, _ = ORIGENS_ESTOQUE_NGI.get(sol["origem"], ORIGENS_ESTOQUE_NGI["GERAL"])
+            try:
+                cursor_dev = conn.cursor()
+                # Confere de novo no banco (outra pessoa pode ter registrado ao mesmo tempo).
+                cursor_dev.execute("SELECT quantidade - COALESCE(quantidade_devolvida, 0) FROM solicitacoes_almoxarifado "
+                                   "WHERE id = %s AND status = 'APROVADA' FOR UPDATE;", (int(sol["id"]),))
+                atual = cursor_dev.fetchone()
+                if not atual or atual[0] < qtd_dev:
+                    conn.rollback()
+                    st.error("A quantidade informada é maior que o saldo ainda não devolvido desta solicitação.")
+                    return
+                cursor_dev.execute(f"UPDATE {tab_estoque} SET quantidade = quantidade + %s WHERE codigo = %s;", (int(qtd_dev), sol["referencia_codigo"]))
+                if cursor_dev.rowcount != 1:
+                    conn.rollback()
+                    st.error("O produto desta solicitação não existe mais no cadastro. Cadastre-o novamente e registre uma entrada.")
+                    return
+                cursor_dev.execute(f"""
+                    INSERT INTO {tab_mov} (data, tipo, codigo, {col_nome}, quantidade, responsavel, coordenacao)
+                    VALUES (%s, 'Devolução', %s, %s, %s, %s, %s);
+                """, (data_dev.strftime("%Y-%m-%d"), sol["referencia_codigo"], sol["item_nome"], int(qtd_dev), quem_dev.strip(), sol["coordenacao"]))
+                cursor_dev.execute("UPDATE solicitacoes_almoxarifado SET quantidade_devolvida = COALESCE(quantidade_devolvida, 0) + %s WHERE id = %s;",
+                                   (int(qtd_dev), int(sol["id"])))
+                conn.commit()
+                st.session_state.msg_devolucao_material = True
+                st.session_state.msg_devolucao_material_texto = (
+                    f"Devolução de {int(qtd_dev)} un. de '{sol['item_nome']}' registrada (solicitação nº {int(sol['id'])}). O saldo voltou ao estoque.")
+                st.rerun()
+            except Exception as erro_dev:
+                conn.rollback()
+                st.error(f"Erro ao registrar a devolução: {erro_dev}")
+    else:
+        st.caption("Para retiradas lançadas em \"Registro de Saída\" do almoxarifado geral, sem pedido no sistema.")
+        df_prod = pd.read_sql_query("SELECT codigo, item, quantidade FROM produtos ORDER BY codigo ASC;", conn)
+        if df_prod.empty:
+            st.info("Nenhum produto cadastrado.")
+            return
+        lista_coord = dados_sob_demanda_ngi("coordenacoes")["Sigla"].tolist() if not dados_sob_demanda_ngi("coordenacoes").empty else ["N/A"]
+        with st.form("form_devolucao_avulsa", clear_on_submit=True):
+            col_a1, col_a2 = st.columns(2)
+            opcao = col_a1.selectbox("Material:", df_prod.index,
+                                     format_func=lambda x: f"{df_prod.loc[x, 'codigo']} - {df_prod.loc[x, 'item']} (Saldo: {df_prod.loc[x, 'quantidade']})")
+            qtd_dev = col_a2.number_input("Quantidade devolvida:", min_value=1, value=1, step=1)
+            quem_dev = col_a1.text_input("Quem está devolvendo:")
+            coord_dev = col_a2.selectbox("Coordenação:", lista_coord)
+            data_dev = col_a1.date_input("Data da devolução:", value=date.today(), format="DD/MM/YYYY")
+            enviar = st.form_submit_button("Registrar devolução", type="primary")
+        if enviar:
+            if not quem_dev.strip():
+                st.error("Informe quem está devolvendo.")
+                return
+            codigo, nome = df_prod.loc[opcao, "codigo"], df_prod.loc[opcao, "item"]
+            try:
+                cursor_dev = conn.cursor()
+                cursor_dev.execute("UPDATE produtos SET quantidade = quantidade + %s WHERE codigo = %s;", (int(qtd_dev), codigo))
+                cursor_dev.execute("""
+                    INSERT INTO movimentacoes (data, tipo, codigo, item, quantidade, responsavel, coordenacao)
+                    VALUES (%s, 'Devolução', %s, %s, %s, %s, %s);
+                """, (data_dev.strftime("%Y-%m-%d"), codigo, nome, int(qtd_dev), quem_dev.strip(), coord_dev))
+                conn.commit()
+                st.session_state.msg_devolucao_material = True
+                st.session_state.msg_devolucao_material_texto = f"Devolução de {int(qtd_dev)} un. de '{nome}' registrada. O saldo voltou ao estoque."
+                st.rerun()
+            except Exception as erro_dev:
+                conn.rollback()
+                st.error(f"Erro ao registrar a devolução: {erro_dev}")
 
 def renderizar_banner(titulo, subtitulo, cor="#147746"):
     """Cabeçalho padrão sem fundo colorido usado no topo de cada tela do
@@ -1975,6 +2251,8 @@ def inicializar_banco_automatico():
     cursor.execute("ALTER TABLE solicitacoes_almoxarifado ADD COLUMN IF NOT EXISTS atividade_associada TEXT;")
     cursor.execute("ALTER TABLE solicitacoes_almoxarifado ADD COLUMN IF NOT EXISTS justificativa_rejeicao TEXT;")
     cursor.execute("ALTER TABLE solicitacoes_almoxarifado ADD COLUMN IF NOT EXISTS lote_id TEXT;")
+    # Quanto do material aprovado voltou ao almoxarifado (sobra devolvida).
+    cursor.execute("ALTER TABLE solicitacoes_almoxarifado ADD COLUMN IF NOT EXISTS quantidade_devolvida INTEGER NOT NULL DEFAULT 0;")
 
     # Colunas para o lembrete automático de devolução em atraso
     cursor.execute("ALTER TABLE emprestimo_registros ADD COLUMN IF NOT EXISTS email_pessoa TEXT;")
@@ -3159,6 +3437,11 @@ with ConexaoExecucaoNGI() as conn:
             if escolha != "Sair do Sistema":
                 manter_sessao_ngi()
 
+            # Reservas de empréstimo: atualiza o "disponível hoje" de cada item
+            # (quando chega o dia da retirada de uma reserva, ela passa a contar).
+            if escolha in ("Empréstimo de Material", "Solicitar Empréstimo", label_solicitacoes, "Relatórios"):
+                sincronizar_disponivel_emprestimos_ngi()
+
             if escolha == "Sair do Sistema":
                 tela_principal_ngi.empty()
                 if st.session_state.SESSION_TOKEN:
@@ -3295,11 +3578,13 @@ with ConexaoExecucaoNGI() as conn:
                             edit_cod_emp = col_ed_e1.text_input("Código / Patrimônio:", value=cod_emp_sel, key=f"ed_cod_emp_{id_emp_sel}")
                             edit_nome_emp = col_ed_e2.text_input("Nome do Item / Equipamento:", value=nome_emp_sel, key=f"ed_nome_emp_{id_emp_sel}")
                     
-                            qtd_emprestados_atual = qtd_tot_sel - qtd_disp_sel
+                            # Conta também as reservas futuras já aprovadas: o total não pode ficar abaixo delas.
+                            cursor.execute("SELECT COALESCE(SUM(quantidade), 0) FROM emprestimo_registros WHERE item_id = %s AND status = 'EMPRESTADO';", (id_emp_sel,))
+                            qtd_emprestados_atual = min(int(cursor.fetchone()[0]), qtd_tot_sel)
                             edit_qtd_tot = col_ed_e1.number_input("Quantidade Total em Acervo:", min_value=qtd_emprestados_atual, value=qtd_tot_sel, step=1, key=f"ed_qtd_tot_emp_{id_emp_sel}")
-                    
+
                             if qtd_emprestados_atual > 0:
-                                st.caption(f"Existem {qtd_emprestados_atual} unidade(s) emprestada(s) no momento. A quantidade total não pode ser menor que isso.")
+                                st.caption(f"Existem {qtd_emprestados_atual} unidade(s) emprestada(s) ou reservada(s). A quantidade total não pode ser menor que isso.")
 
                             edit_obs_emp = col_ed_e2.text_area("Observações / Descrição:", value=obs_emp_sel, key=f"ed_obs_emp_{id_emp_sel}")
 
@@ -3330,6 +3615,7 @@ with ConexaoExecucaoNGI() as conn:
                                                 cursor.execute("UPDATE emprestimo_itens SET foto = %s WHERE id = %s;", (psycopg2.Binary(foto_emp_bytes), id_emp_sel))
                                             elif remover_foto_emp:
                                                 cursor.execute("UPDATE emprestimo_itens SET foto = NULL WHERE id = %s;", (id_emp_sel,))
+                                            atualizar_disponivel_emprestimos_ngi(cursor)
                                             conn.commit()
                                             st.success(f"Item '{edit_nome_emp}' atualizado com sucesso!")
                                             st.rerun()
@@ -3432,21 +3718,21 @@ with ConexaoExecucaoNGI() as conn:
                             if st.form_submit_button("Confirmar Empréstimo", type="primary"):
                                 if opcoes_usuarios and pessoa_selecionada_label in opcoes_usuarios:
                                     nome_pessoa, email_pessoa_saida = opcoes_usuarios[pessoa_selecionada_label]
+                                    cursor.execute("SELECT quantidade_total FROM emprestimo_itens WHERE id = %s;", (item_id,))
+                                    livre_periodo = disponivel_no_periodo_ngi(item_id, cursor.fetchone()[0], data_retirada, data_prevista) if data_prevista >= data_retirada else 0
                                     if data_prevista < data_retirada:
                                         st.error("A data prevista de devolução não pode ser anterior à data de retirada!")
+                                    elif qtd_saida > livre_periodo:
+                                        st.error(f"Só há {livre_periodo} unidade(s) livre(s) de '{item_nome}' em {texto_periodo_ngi(data_retirada, data_prevista)} (já existem reservas nesse período). Veja a agenda do item em \"Fazer Solicitação\".")
                                     else:
                                         cursor.execute("""
-                                    INSERT INTO emprestimo_registros 
+                                    INSERT INTO emprestimo_registros
                                     (item_id, item_nome, quantidade, pessoa, coordenacao, data_retirada, data_prevista, status, email_pessoa)
                                     VALUES (%s, %s, %s, %s, %s, %s, %s, 'EMPRESTADO', %s);
                                 """, (item_id, item_nome, qtd_saida, nome_pessoa, coord_pessoa, data_retirada, data_prevista, email_pessoa_saida))
-                                
-                                        cursor.execute("""
-                                    UPDATE emprestimo_itens 
-                                    SET quantidade_disponivel = quantidade_disponivel - %s 
-                                    WHERE id = %s;
-                                """, (qtd_saida, item_id))
-                                
+
+                                        atualizar_disponivel_emprestimos_ngi(cursor)
+
                                         conn.commit()
                                         st.success(f"Empréstimo registrado com sucesso para {nome_pessoa}!")
                                         st.rerun()
@@ -3475,31 +3761,55 @@ with ConexaoExecucaoNGI() as conn:
                             for e in emp_ativos
                         }
 
-                        with st.form("form_registro_devolucao", clear_on_submit=True):
-                            emp_selecionado_label = st.selectbox("Selecione o Empréstimo a ser Baixado*", list(opcoes_dev.keys()))
-                            reg_id, item_id, item_nome, qtd, pessoa_orig, d_ret, d_prev = opcoes_dev[emp_selecionado_label]
+                        if st.session_state.pop("msg_devolucao_emp", None):
+                            st.success(st.session_state.pop("msg_devolucao_emp_texto", "Devolução registrada!"))
+                        # Fora do formulário: ao trocar o empréstimo, o limite da quantidade acompanha.
+                        emp_selecionado_label = st.selectbox("Selecione o Empréstimo a ser Baixado*", list(opcoes_dev.keys()), key="devolucao_emp_sel")
+                        reg_id, item_id, item_nome, qtd, pessoa_orig, d_ret, d_prev = opcoes_dev[emp_selecionado_label]
 
-                            col_d1, col_d2 = st.columns(2)
-                            pessoa_devolvendo = col_d1.text_input("Nome de Quem Está Devolvendo*", value=pessoa_orig)
-                            data_devolucao = col_d2.date_input("Data Real da Devolução*", value=date.today(), format="DD/MM/YYYY")
+                        with st.form("form_registro_devolucao", clear_on_submit=True):
+                            col_d1, col_d2, col_d3 = st.columns(3)
+                            qtd_devolvida = col_d1.number_input(f"Quantidade devolvida (de {qtd})*", min_value=1, max_value=int(qtd), value=int(qtd), step=1)
+                            pessoa_devolvendo = col_d2.text_input("Nome de Quem Está Devolvendo*", value=pessoa_orig)
+                            data_devolucao = col_d3.date_input("Data Real da Devolução*", value=date.today(), format="DD/MM/YYYY")
+                            st.caption("Devolução parcial: informe só o que voltou. O restante continua emprestado no nome da pessoa.")
 
                             if st.form_submit_button("Confirmar Devolução", type="primary"):
                                 if pessoa_devolvendo.strip():
-                                    cursor.execute("""
-                                UPDATE emprestimo_registros 
-                                SET status = 'DEVOLVIDO', data_devolucao = %s, responsavel_devolucao = %s 
-                                WHERE id = %s;
-                            """, (data_devolucao, pessoa_devolvendo.strip(), reg_id))
-
-                                    cursor.execute("""
-                                UPDATE emprestimo_itens 
-                                SET quantidade_disponivel = quantidade_disponivel + %s 
-                                WHERE id = %s;
-                            """, (qtd, item_id))
-
-                                    conn.commit()
-                                    st.success(f"Devolução do item '{item_nome}' realizada com sucesso!")
-                                    st.rerun()
+                                    try:
+                                        if int(qtd_devolvida) >= int(qtd):
+                                            cursor.execute("""
+                                        UPDATE emprestimo_registros
+                                        SET status = 'DEVOLVIDO', data_devolucao = %s, responsavel_devolucao = %s
+                                        WHERE id = %s AND status = 'EMPRESTADO';
+                                    """, (data_devolucao, pessoa_devolvendo.strip(), reg_id))
+                                        else:
+                                            # Parte devolvida vira um registro DEVOLVIDO; o original fica com o que falta.
+                                            cursor.execute("""
+                                        INSERT INTO emprestimo_registros
+                                        (item_id, item_nome, quantidade, pessoa, coordenacao, data_retirada, data_prevista, data_devolucao, status, responsavel_devolucao, email_pessoa)
+                                        SELECT item_id, item_nome, %s, pessoa, coordenacao, data_retirada, data_prevista, %s, 'DEVOLVIDO', %s, email_pessoa
+                                        FROM emprestimo_registros WHERE id = %s AND status = 'EMPRESTADO' AND quantidade > %s;
+                                    """, (int(qtd_devolvida), data_devolucao, pessoa_devolvendo.strip(), reg_id, int(qtd_devolvida)))
+                                            cursor.execute("""
+                                        UPDATE emprestimo_registros SET quantidade = quantidade - %s
+                                        WHERE id = %s AND status = 'EMPRESTADO' AND quantidade > %s;
+                                    """, (int(qtd_devolvida), reg_id, int(qtd_devolvida)))
+                                        if cursor.rowcount != 1:
+                                            conn.rollback()
+                                            st.error("Este empréstimo foi alterado por outra pessoa. Atualize a página e tente de novo.")
+                                        else:
+                                            atualizar_disponivel_emprestimos_ngi(cursor)
+                                            conn.commit()
+                                            falta = int(qtd) - int(qtd_devolvida)
+                                            st.session_state.msg_devolucao_emp = True
+                                            st.session_state.msg_devolucao_emp_texto = (
+                                                f"Devolução de {int(qtd_devolvida)} un. de '{item_nome}' registrada!"
+                                                + (f" Ainda faltam {falta} un. emprestada(s) para {pessoa_orig}." if falta > 0 else ""))
+                                            st.rerun()
+                                    except Exception as ex_dev_emp:
+                                        conn.rollback()
+                                        st.error(f"Erro ao registrar a devolução: {ex_dev_emp}")
                                 else:
                                     st.error("Preencha o nome da pessoa responsável pela devolução.")
 
@@ -3550,8 +3860,8 @@ with ConexaoExecucaoNGI() as conn:
                         st.session_state.carrinho_emprestimo = []
 
                     df_todos_itens_emprestimo_admin = pd.read_sql_query("""
-                SELECT ei.id, ei.codigo, ei.item, ei.quantidade_disponivel,
-                       (SELECT MIN(er.data_prevista) FROM emprestimo_registros er WHERE er.item_id = ei.id AND er.status = 'EMPRESTADO') AS previsao_devolucao
+                SELECT ei.id, ei.codigo, ei.item, ei.quantidade_total, ei.quantidade_disponivel,
+                       (SELECT MIN(er.data_prevista) FROM emprestimo_registros er WHERE er.item_id = ei.id AND er.status = 'EMPRESTADO' AND er.data_retirada <= CURRENT_DATE) AS previsao_devolucao
                 FROM emprestimo_itens ei
                 ORDER BY ei.codigo ASC;
             """, conn)
@@ -3579,7 +3889,8 @@ with ConexaoExecucaoNGI() as conn:
                         df_status_emp_admin["Status"] = df_status_emp_admin.apply(status_texto_emprestimo_admin, axis=1)
                         df_status_emp_admin = df_status_emp_admin.rename(columns={"codigo": "Código", "item": "Item"})[["Código", "Item", "Status"]]
                         st.dataframe(df_status_emp_admin.style.map(destacar_status_emprestimo_admin, subset=['Status']), use_container_width=True, hide_index=True)
-                        st.caption("Um item indisponível não aparece na lista de seleção abaixo — verifique aqui a previsão de devolução antes de planejar a retirada.")
+                        st.caption("Situação de hoje. Para outra data, informe o período no passo 1: a lista de itens mostra o que está livre nesse período.")
+                        painel_agenda_emprestimos_ngi(df_todos_itens_emprestimo_admin, "admin")
 
                         painel_pendencias_devolucao_ngi(st.session_state.EMAIL_USUARIO_LOGADO, st.session_state.NOME_USUARIO_LOGADO)
 
@@ -3591,20 +3902,26 @@ with ConexaoExecucaoNGI() as conn:
                             data_prev_admin = col_dta2.date_input("Data de Devolução: *", value=date.today(), format="DD/MM/YYYY", key="data_prev_admin")
                             coord_sol_admin = col_dta3.selectbox("Coordenação:", lista_siglas_coord_admin, key="coord_carrinho_admin")
 
-                            df_raw_emp_admin = df_todos_itens_emprestimo_admin[df_todos_itens_emprestimo_admin["quantidade_disponivel"] > 0].reset_index(drop=True)
-                            passo_pedido_ngi(2, 'Escolha o item e clique em "Adicionar ao carrinho"')
-
-                            if df_raw_emp_admin.empty:
-                                st.warning("Nenhum item disponível para adicionar no momento — confira a previsão de devolução no catálogo acima.")
+                            passo_pedido_ngi(2, 'Escolha o item e clique em "Adicionar ao carrinho"',
+                                             detalhe=f"disponível em {texto_periodo_ngi(data_retirada_admin, data_prev_admin)}" if data_prev_admin >= data_retirada_admin else "")
+                            if data_prev_admin < data_retirada_admin:
+                                df_raw_emp_admin = df_todos_itens_emprestimo_admin.iloc[0:0]
+                                st.warning("A Data de Devolução não pode ser anterior à Data de Retirada. Ajuste o período no passo 1.")
                             else:
+                                df_raw_emp_admin = itens_disponiveis_periodo_ngi(df_todos_itens_emprestimo_admin, data_retirada_admin, data_prev_admin)
+                                df_raw_emp_admin = df_raw_emp_admin[df_raw_emp_admin["disponivel_periodo"] > 0].reset_index(drop=True)
+                                if df_raw_emp_admin.empty:
+                                    st.warning("Nenhum item livre nesse período — consulte a agenda dos itens acima e escolha outras datas.")
+
+                            if not df_raw_emp_admin.empty:
                                 col_add_a1, col_add_a2, col_add_a3 = st.columns([3, 1, 1.3])
                                 opcao_sol_admin = col_add_a1.selectbox(
                                     "Item:",
                                     df_raw_emp_admin.index,
-                                    format_func=lambda x: f"{df_raw_emp_admin.loc[x, 'item']} (Disponível: {df_raw_emp_admin.loc[x, 'quantidade_disponivel']})",
+                                    format_func=lambda x: f"{df_raw_emp_admin.loc[x, 'item']} (Disponível no período: {df_raw_emp_admin.loc[x, 'disponivel_periodo']})",
                                     key="select_emprestimo_admin"
                                 )
-                                qtd_sol_admin = col_add_a2.number_input("Quantidade:", min_value=1, max_value=int(df_raw_emp_admin.loc[opcao_sol_admin, "quantidade_disponivel"]), value=1, step=1, key="qtd_emprestimo_admin")
+                                qtd_sol_admin = col_add_a2.number_input("Quantidade:", min_value=1, max_value=int(df_raw_emp_admin.loc[opcao_sol_admin, "disponivel_periodo"]), value=1, step=1, key="qtd_emprestimo_admin")
                                 col_add_a3.markdown("<div style='height: 28px;'></div>", unsafe_allow_html=True)
                                 with col_add_a3:
                                     with st.container(key="btn_add_1"):
@@ -3612,7 +3929,7 @@ with ConexaoExecucaoNGI() as conn:
                                 if clicou_add_1:
                                     item_id_sel_admin = int(df_raw_emp_admin.loc[opcao_sol_admin, "id"])
                                     nome_sel_admin = df_raw_emp_admin.loc[opcao_sol_admin, "item"]
-                                    adicionar_item_carrinho_ngi("carrinho_emprestimo", {"item_id": item_id_sel_admin, "item": nome_sel_admin, "quantidade": int(qtd_sol_admin)}, df_raw_emp_admin.loc[opcao_sol_admin, "quantidade_disponivel"])
+                                    adicionar_item_carrinho_ngi("carrinho_emprestimo", {"item_id": item_id_sel_admin, "item": nome_sel_admin, "quantidade": int(qtd_sol_admin)}, df_raw_emp_admin.loc[opcao_sol_admin, "disponivel_periodo"])
 
                             if st.session_state.carrinho_emprestimo:
                                 passo_pedido_ngi(3, "Confira o carrinho", detalhe=texto_qtd_itens_ngi(len(st.session_state.carrinho_emprestimo)))
@@ -3703,6 +4020,8 @@ A aceitação eletrônica deste Termo ficará vinculada à respectiva solicitaç
                                         st.error("A Data de Devolução não pode ser anterior à Data de Retirada!")
                                     elif not aceite_termo_admin:
                                         st.error("A solicitação de empréstimo somente será efetivada após a leitura e aceitação do Termo de Responsabilidade!")
+                                    elif problemas_periodo_admin := conferir_carrinho_emprestimo_ngi(st.session_state.carrinho_emprestimo, data_retirada_admin, data_prev_admin):
+                                        st.error("Alguns itens do carrinho não estão livres no período escolhido. Ajuste a quantidade ou as datas: " + "; ".join(problemas_periodo_admin))
                                     else:
                                         try:
                                             lote_id_admin = str(uuid.uuid4())
@@ -4113,7 +4432,7 @@ A aceitação eletrônica deste Termo ficará vinculada à respectiva solicitaç
 
                 df_todos_itens_emprestimo = pd.read_sql_query("""
             SELECT ei.id, ei.codigo, ei.item, ei.quantidade_total, ei.quantidade_disponivel, ei.observacao, NULL::bytea AS foto,
-                   (SELECT MIN(er.data_prevista) FROM emprestimo_registros er WHERE er.item_id = ei.id AND er.status = 'EMPRESTADO') AS previsao_devolucao
+                   (SELECT MIN(er.data_prevista) FROM emprestimo_registros er WHERE er.item_id = ei.id AND er.status = 'EMPRESTADO' AND er.data_retirada <= CURRENT_DATE) AS previsao_devolucao
             FROM emprestimo_itens ei
             ORDER BY ei.codigo ASC;
         """, conn)
@@ -4130,7 +4449,8 @@ A aceitação eletrônica deste Termo ficará vinculada à respectiva solicitaç
                     aba_emp_catalogo, aba_emp_solicitar = st.tabs(["Itens disponíveis", "Fazer solicitação (carrinho)"])
                     with aba_emp_catalogo:
                         renderizar_catalogo_emprestimos(df_emp_disp_user, solicitante=True)
-                        st.caption("Para pedir, abra a aba \"Fazer solicitação (carrinho)\" logo acima. Itens indisponíveis podem ser consultados no catálogo, mas não podem ser adicionados à solicitação.")
+                        st.caption("O catálogo mostra a situação de hoje. Um item em uso hoje pode estar livre na data que você precisa: consulte a agenda abaixo. Para pedir, abra a aba \"Fazer solicitação (carrinho)\" logo acima.")
+                        painel_agenda_emprestimos_ngi(df_todos_itens_emprestimo, "usuario")
                     with aba_emp_solicitar:
                         if "carrinho_emprestimo" not in st.session_state:
                             st.session_state.carrinho_emprestimo = []
@@ -4147,20 +4467,26 @@ A aceitação eletrônica deste Termo ficará vinculada à respectiva solicitaç
                             data_prev_sol = col_dt2.date_input("Data de Devolução: *", value=date.today(), format="DD/MM/YYYY", key="data_prev_carrinho_emp")
                             coord_sol_emp = col_dt3.selectbox("Coordenação:", lista_siglas_coord_emp_user, key="coord_carrinho_emp")
 
-                            df_raw_emp_user = df_todos_itens_emprestimo[df_todos_itens_emprestimo["quantidade_disponivel"] > 0].reset_index(drop=True)
-                            passo_pedido_ngi(2, 'Escolha o item e clique em "Adicionar ao carrinho"')
-
-                            if df_raw_emp_user.empty:
-                                st.warning("Nenhum item disponível para adicionar no momento — confira a previsão de devolução no catálogo acima.")
+                            passo_pedido_ngi(2, 'Escolha o item e clique em "Adicionar ao carrinho"',
+                                             detalhe=f"disponível em {texto_periodo_ngi(data_retirada_sol, data_prev_sol)}" if data_prev_sol >= data_retirada_sol else "")
+                            if data_prev_sol < data_retirada_sol:
+                                df_raw_emp_user = df_todos_itens_emprestimo.iloc[0:0]
+                                st.warning("A Data de Devolução não pode ser anterior à Data de Retirada. Ajuste o período no passo 1.")
                             else:
+                                df_raw_emp_user = itens_disponiveis_periodo_ngi(df_todos_itens_emprestimo, data_retirada_sol, data_prev_sol)
+                                df_raw_emp_user = df_raw_emp_user[df_raw_emp_user["disponivel_periodo"] > 0].reset_index(drop=True)
+                                if df_raw_emp_user.empty:
+                                    st.warning("Nenhum item livre nesse período — consulte a agenda dos itens na aba \"Itens disponíveis\" e escolha outras datas.")
+
+                            if not df_raw_emp_user.empty:
                                 col_add_e1, col_add_e2, col_add_e3 = st.columns([3, 1, 1.3])
                                 opcao_sol_emp = col_add_e1.selectbox(
                                     "Item:",
                                     df_raw_emp_user.index,
-                                    format_func=lambda x: f"{df_raw_emp_user.loc[x, 'item']} (Disponível: {df_raw_emp_user.loc[x, 'quantidade_disponivel']})",
+                                    format_func=lambda x: f"{df_raw_emp_user.loc[x, 'item']} (Disponível no período: {df_raw_emp_user.loc[x, 'disponivel_periodo']})",
                                     key="select_emprestimo_carrinho"
                                 )
-                                qtd_sol_emp = col_add_e2.number_input("Quantidade:", min_value=1, max_value=int(df_raw_emp_user.loc[opcao_sol_emp, "quantidade_disponivel"]), value=1, step=1, key="qtd_emprestimo_carrinho")
+                                qtd_sol_emp = col_add_e2.number_input("Quantidade:", min_value=1, max_value=int(df_raw_emp_user.loc[opcao_sol_emp, "disponivel_periodo"]), value=1, step=1, key="qtd_emprestimo_carrinho")
                                 col_add_e3.markdown("<div style='height: 28px;'></div>", unsafe_allow_html=True)
                                 with col_add_e3:
                                     with st.container(key="btn_add_6"):
@@ -4168,7 +4494,7 @@ A aceitação eletrônica deste Termo ficará vinculada à respectiva solicitaç
                                 if clicou_add_6:
                                     item_id_sel = int(df_raw_emp_user.loc[opcao_sol_emp, "id"])
                                     nome_sel_emp = df_raw_emp_user.loc[opcao_sol_emp, "item"]
-                                    adicionar_item_carrinho_ngi("carrinho_emprestimo", {"item_id": item_id_sel, "item": nome_sel_emp, "quantidade": int(qtd_sol_emp)}, df_raw_emp_user.loc[opcao_sol_emp, "quantidade_disponivel"])
+                                    adicionar_item_carrinho_ngi("carrinho_emprestimo", {"item_id": item_id_sel, "item": nome_sel_emp, "quantidade": int(qtd_sol_emp)}, df_raw_emp_user.loc[opcao_sol_emp, "disponivel_periodo"])
 
                             if st.session_state.carrinho_emprestimo:
                                 passo_pedido_ngi(3, "Confira o carrinho", detalhe=texto_qtd_itens_ngi(len(st.session_state.carrinho_emprestimo)))
@@ -4259,6 +4585,8 @@ A aceitação eletrônica deste Termo ficará vinculada à respectiva solicitaç
                                         st.error("A Data de Devolução não pode ser anterior à Data de Retirada!")
                                     elif not aceite_termo:
                                         st.error("A solicitação de empréstimo somente será efetivada após a leitura e aceitação do Termo de Responsabilidade!")
+                                    elif problemas_periodo_emp := conferir_carrinho_emprestimo_ngi(st.session_state.carrinho_emprestimo, data_retirada_sol, data_prev_sol):
+                                        st.error("Alguns itens do carrinho não estão livres no período escolhido. Ajuste a quantidade ou as datas: " + "; ".join(problemas_periodo_emp))
                                     else:
                                         try:
                                             lote_id_novo = str(uuid.uuid4())
@@ -4292,6 +4620,7 @@ A aceitação eletrônica deste Termo ficará vinculada à respectiva solicitaç
                 tipo AS "Tipo",
                 item_nome AS "Item",
                 quantidade AS "Quantidade",
+                CASE WHEN tipo = 'MATERIAL' AND status = 'APROVADA' THEN COALESCE(quantidade_devolvida, 0)::text ELSE '-' END AS "Devolvido ao almoxarifado",
                 COALESCE(atividade_associada, '-') AS "Atividade Associada",
                 COALESCE(to_char(data_retirada, 'DD/MM/YYYY'), '-') AS "Data de Retirada",
                 COALESCE(to_char(data_prevista, 'DD/MM/YYYY'), '-') AS "Data de Devolução",
@@ -4432,19 +4761,21 @@ A aceitação eletrônica deste Termo ficará vinculada à respectiva solicitaç
                                                     st.success("Solicitação aprovada e usuário notificado por e-mail!")
                                                     st.rerun()
                                             else:
-                                                cursor.execute("SELECT quantidade_disponivel FROM emprestimo_itens WHERE id = %s;", (int(sol["referencia_codigo"]),))
+                                                # Trava o item para que duas aprovações simultâneas não reservem a mesma unidade.
+                                                cursor.execute("SELECT quantidade_total FROM emprestimo_itens WHERE id = %s FOR UPDATE;", (int(sol["referencia_codigo"]),))
                                                 res_emp = cursor.fetchone()
-                                                if not res_emp or res_emp[0] < sol["quantidade"]:
-                                                    st.error("Saldo insuficiente disponível para aprovar este empréstimo.")
+                                                retirada_sol = sol["data_retirada"] if pd.notna(sol["data_retirada"]) else date.today()
+                                                livre_sol = disponivel_no_periodo_ngi(sol["referencia_codigo"], res_emp[0], retirada_sol, sol["data_prevista"]) if res_emp and pd.notna(sol["data_prevista"]) else 0
+                                                if not res_emp or livre_sol < sol["quantidade"]:
+                                                    conn.rollback()
+                                                    st.error(f"Não há unidades livres suficientes em {texto_periodo_ngi(retirada_sol, sol['data_prevista']) if pd.notna(sol['data_prevista']) else 'período não informado'} (livres: {livre_sol}). O item já está reservado nesse período.")
                                                 else:
                                                     cursor.execute("""
                                                 INSERT INTO emprestimo_registros 
                                                 (item_id, item_nome, quantidade, pessoa, coordenacao, data_retirada, data_prevista, status, email_pessoa)
                                                 VALUES (%s, %s, %s, %s, %s, %s, %s, 'EMPRESTADO', %s);
-                                            """, (int(sol["referencia_codigo"]), sol["item_nome"], sol["quantidade"], sol["solicitante_nome"], sol["coordenacao"], sol["data_retirada"] if sol["data_retirada"] is not None else date.today(), sol["data_prevista"], sol["solicitante_email"]))
-                                                    cursor.execute("""
-                                                UPDATE emprestimo_itens SET quantidade_disponivel = quantidade_disponivel - %s WHERE id = %s;
-                                            """, (sol["quantidade"], int(sol["referencia_codigo"])))
+                                            """, (int(sol["referencia_codigo"]), sol["item_nome"], sol["quantidade"], sol["solicitante_nome"], sol["coordenacao"], retirada_sol, sol["data_prevista"], sol["solicitante_email"]))
+                                                    atualizar_disponivel_emprestimos_ngi(cursor)
                                                     cursor.execute("""
                                                 UPDATE solicitacoes_almoxarifado SET status = 'APROVADA', data_decisao = CURRENT_TIMESTAMP, aprovador = %s 
                                                 WHERE id = %s;
@@ -4459,7 +4790,7 @@ A aceitação eletrônica deste Termo ficará vinculada à respectiva solicitaç
                                                             f"""
                                                     <p>Olá, {sol['solicitante_nome']},</p>
                                                     <p>Sua solicitação de empréstimo do item <b>{sol['item_nome']}</b> (Quantidade: {sol['quantidade']}) foi <b>aprovada</b>.</p>
-                                                    <p>O item já está disponível para retirada no Almoxarifado.</p>
+                                                    <p>O item está reservado para você no período de <b>{texto_periodo_ngi(retirada_sol, sol['data_prevista'])}</b> e poderá ser retirado no Almoxarifado a partir de {retirada_sol.strftime('%d/%m/%Y')}.</p>
                                                     <p>Atenciosamente,<br>Gestão de Almoxarifado NGI Carajás</p>
                                                     """
                                                         ),
@@ -4507,6 +4838,7 @@ A aceitação eletrônica deste Termo ficará vinculada à respectiva solicitaç
                     tipo AS "Tipo",
                     item_nome AS "Item",
                     quantidade AS "Quantidade",
+                    CASE WHEN tipo = 'MATERIAL' AND status = 'APROVADA' THEN COALESCE(quantidade_devolvida, 0)::text ELSE '-' END AS "Devolvido",
                     solicitante_nome AS "Solicitante",
                     solicitante_email AS "E-mail",
                     coordenacao AS "Coordenação",
@@ -4841,13 +5173,16 @@ A aceitação eletrônica deste Termo ficará vinculada à respectiva solicitaç
         
                 aba_movimentacao = option_menu(
                     menu_title=None,
-                    options=["Registro de Entrada", "Registro de Saída", "Histórico de Movimentação"],
-                    icons=["arrow-down-circle", "arrow-up-circle", ""], # Ícone de histórico removido completamente para não parecer IA
+                    options=["Registro de Entrada", "Registro de Saída", "Registro de Devolução", "Histórico de Movimentação"],
+                    icons=["arrow-down-circle", "arrow-up-circle", "arrow-return-left", ""], # Ícone de histórico removido completamente para não parecer IA
                     orientation="horizontal",
                     styles=ESTILO_MENU_HORIZONTAL
                 )
-        
-                if dados_sob_demanda_ngi("produtos").empty:
+
+                if aba_movimentacao == "Registro de Devolução":
+                    # Vale para todos os estoques (geral, Brigada, Pesquisa e Livros).
+                    registro_devolucao_material_ngi()
+                elif dados_sob_demanda_ngi("produtos").empty:
                     st.warning("Nenhum produto cadastrado para movimentar.")
                 else:
                     df_raw_prod = pd.read_sql_query("SELECT codigo, item, quantidade FROM produtos ORDER BY codigo ASC", conn)
