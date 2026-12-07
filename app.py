@@ -1290,21 +1290,40 @@ def registro_devolucao_material_ngi():
             st.info("Nenhuma solicitação de material aprovada com saldo a devolver.")
             return
 
+        # Texto curto na lista; os detalhes aparecem no resumo do passo 2.
         def rotulo(x):
             s = df_aprov.loc[x]
-            quando = converter_para_horario_br(s["data_decisao"]).strftime("%d/%m/%Y") if pd.notna(s["data_decisao"]) else "-"
-            origem = ORIGENS_ESTOQUE_NGI.get(s["origem"], ORIGENS_ESTOQUE_NGI["GERAL"])[3]
-            extra = f", já devolvido {int(s['devolvida'])}" if int(s["devolvida"]) else ""
-            return (f"Nº {int(s['id'])} · {s['item_nome']} · {s['solicitante_nome']} ({s['coordenacao'] or '-'}) · "
-                    f"aprovado em {quando} · entregue {int(s['quantidade'])}{extra} · {origem}")
+            return f"Nº {int(s['id'])} · {s['item_nome']} · {s['solicitante_nome']} ({s['coordenacao'] or '-'})"
 
-        opcao = st.selectbox("Solicitação (digite para buscar pelo nº, item ou nome):", df_aprov.index, format_func=rotulo,
-                             key="devolucao_material_sol")
+        passo_pedido_ngi(1, "Escolha a solicitação", detalhe="digite o nº, o item ou o nome para buscar")
+        opcao = st.selectbox("Solicitação:", df_aprov.index, format_func=rotulo,
+                             key="devolucao_material_sol", label_visibility="collapsed")
         sol = df_aprov.loc[opcao]
         restante = int(sol["quantidade"]) - int(sol["devolvida"])
+
+        passo_pedido_ngi(2, "Confira e registre")
+        quando = converter_para_horario_br(sol["data_decisao"]).strftime("%d/%m/%Y") if pd.notna(sol["data_decisao"]) else "-"
+        origem = ORIGENS_ESTOQUE_NGI.get(sol["origem"], ORIGENS_ESTOQUE_NGI["GERAL"])[3]
+        resumo = [("Entregue", int(sol["quantidade"]), ""), ("Já devolvido", int(sol["devolvida"]), ""), ("Pode devolver", restante, " destaque")]
+        st.markdown(
+            '<style>.ngi-dev-titulo{font-size:15px;font-weight:700;color:#1b3627;margin:4px 0 2px}'
+            '.ngi-dev-titulo span{font-weight:500;color:#5f7365}'
+            '.ngi-dev-meta{font-size:12px;color:#6a7b73;margin-bottom:12px}'
+            '.ngi-dev-resumo{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin-bottom:16px}'
+            '.ngi-dev-box{background:#f3f6f4;border:1px solid #e1e8e3;border-radius:10px;padding:12px 16px}'
+            '.ngi-dev-box small{display:block;font-size:12px;color:#63766a}'
+            '.ngi-dev-box b{display:block;font-size:24px;line-height:1.3;color:#1c3828}'
+            '.ngi-dev-box.destaque{background:#e9f4ee;border-color:#cfe3d6}.ngi-dev-box.destaque b,.ngi-dev-box.destaque small{color:#147746}'
+            '@media(max-width:640px){.ngi-dev-resumo{gap:6px}.ngi-dev-box{padding:10px}.ngi-dev-box b{font-size:20px}}</style>'
+            f'<div class="ngi-dev-titulo">Nº {int(sol["id"])} · {html.escape(str(sol["item_nome"]))} '
+            f'<span>— {html.escape(str(sol["solicitante_nome"]))} ({html.escape(str(sol["coordenacao"] or "-"))})</span></div>'
+            f'<div class="ngi-dev-meta">Aprovado em {quando} · {html.escape(origem)}</div>'
+            '<div class="ngi-dev-resumo">' + ''.join(
+                f'<div class="ngi-dev-box{classe}"><small>{nome}</small><b>{valor}</b></div>' for nome, valor, classe in resumo) +
+            '</div>', unsafe_allow_html=True)
         with st.form("form_devolucao_material", clear_on_submit=True):
             col_d1, col_d2, col_d3 = st.columns(3)
-            qtd_dev = col_d1.number_input(f"Quantidade devolvida (máx. {restante}):", min_value=1, max_value=restante, value=1, step=1)
+            qtd_dev = col_d1.number_input("Quantidade devolvida:", min_value=1, max_value=restante, value=1, step=1)
             quem_dev = col_d2.text_input("Quem está devolvendo:", value=str(sol["solicitante_nome"]))
             data_dev = col_d3.date_input("Data da devolução:", value=date.today(), format="DD/MM/YYYY")
             enviar = st.form_submit_button("Registrar devolução", type="primary")
