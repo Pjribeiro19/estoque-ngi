@@ -62,7 +62,7 @@ COOKIE_SEGURO = bool(os.environ.get("RENDER"))
 
 # Versão do CSS: troque o número quando mudar o visual, para o navegador
 # baixar o arquivo novo em vez de usar o guardado.
-VERSAO_ESTILO = "2"
+VERSAO_ESTILO = "3"
 
 app = Flask(__name__)
 # O Render fica na frente do Flask (proxy): isso faz o Flask enxergar o
@@ -3080,6 +3080,8 @@ table.tabela { width: 100%; border-collapse: collapse; font-size: 14px; }
 .passo b { flex: 0 0 26px; height: 26px; border-radius: 50%; background: var(--verde); color: #fff; display: grid; place-items: center; font-size: 13px; }
 .passo small { font-weight: 500; color: var(--texto-suave); font-size: 13px; }
 .cartao-titulo + .passo { margin-top: 4px; }
+.carr-campo-busca { margin-bottom: 12px; }
+.carr-sem-resultado { margin: -4px 0 10px; color: #ba3445; }
 .linha-add { display: grid; grid-template-columns: minmax(0, 3fr) minmax(90px, 1fr) auto; gap: 12px; align-items: end; }
 .carr-lista { border: 1px solid var(--borda); border-radius: 10px; background: #f8fbf9; overflow: hidden; }
 .carr-lista table { width: 100%; border-collapse: collapse; font-size: 14px; }
@@ -3613,6 +3615,8 @@ TEMPLATES["componentes.html"] = r"""
   {% if passos == 4 %}{{ caller('antes') }}{% endif %}
   <div class="passo"><b>{{ inicio }}</b>Escolha o item e clique em "Adicionar ao carrinho" <small class="carr-periodo"></small></div>
   <div class="aviso aviso carr-periodo-invalido" hidden>{{ icone('warning') }}<div>A Data de Devolução não pode ser anterior à Data de Retirada. Ajuste o período.</div></div>
+  <div class="campo carr-campo-busca"><label>Buscar {{ rotulo_item|lower }}</label><input type="search" class="carr-busca" placeholder="Digite o nome ou o código para encontrar..." autocomplete="off"></div>
+  <p class="nota carr-sem-resultado" hidden>Nenhum item encontrado com essa busca.</p>
   <div class="linha-add">
     <div class="campo"><label>{{ rotulo_item }}</label><select class="carr-item">
       {% for i in itens %}{% set m = i[maximo]|int %}<option value="{{ i[chave] }}" data-max="{{ m }}" data-nome="{{ i[nome] }}" data-codigo="{{ i[codigo] if codigo else '' }}" {{ 'disabled' if m <= 0 }}>{% if formato == 'saldo' %}{{ i[codigo] }} - {{ i[nome] }} (Saldo: {{ m }}){% elif formato == 'periodo' %}{{ i[nome] }} (Disponível no período: {{ m }}){% else %}{{ i[nome] }} (Disponível: {{ m }}){% endif %}</option>{% endfor %}
@@ -4451,7 +4455,8 @@ JS_SIGAL = r"""
     const comCodigo = form.dataset.comCodigo === '1';
     let itens = [];
     try { itens = JSON.parse(form.dataset.inicial || '[]').filter(i => i && i.chave); } catch (e) { itens = []; }
-    const opcao = chave => [...sel.options].find(o => o.value === String(chave));
+    const todas = [...sel.options];
+    const opcao = chave => todas.find(o => o.value === String(chave));
     const maxDe = chave => { const o = opcao(chave); return o ? parseInt(o.dataset.max || '0', 10) : 0; };
     function celula(texto, classe) { const td = document.createElement('td'); if (classe) td.className = classe; td.textContent = texto; return td; }
     function desenhar() {
@@ -4518,17 +4523,30 @@ JS_SIGAL = r"""
       if (!url || !inicio.value || !fim.value) return;
       const ruim = fim.value < inicio.value;
       invalido.hidden = !ruim;
-      if (ruim) { [...sel.options].forEach(o => { o.disabled = true; o.dataset.max = 0; }); periodo.textContent = ''; desenhar(); return; }
+      if (ruim) { todas.forEach(o => { o.disabled = true; o.dataset.max = 0; }); periodo.textContent = ''; desenhar(); return; }
       periodo.textContent = '· disponível em ' + (inicio.value === fim.value ? textoData(inicio.value) : textoData(inicio.value) + ' a ' + textoData(fim.value));
       try {
         const r = await fetch(`${url}?inicio=${inicio.value}&fim=${fim.value}`, { credentials: 'same-origin' });
         if (!r.ok) return;
         const livres = await r.json();
-        [...sel.options].forEach(o => { const n = livres[o.value] || 0; o.dataset.max = n; o.disabled = n <= 0; o.textContent = `${o.dataset.nome} (Disponível no período: ${n})`; });
+        todas.forEach(o => { const n = livres[o.value] || 0; o.dataset.max = n; o.disabled = n <= 0; o.textContent = `${o.dataset.nome} (Disponível no período: ${n})`; });
         if (sel.selectedOptions[0]?.disabled) { const livre = [...sel.options].find(o => !o.disabled); if (livre) livre.selected = true; }
         ajustarMax(); desenhar();
       } catch (e) { }
     }
+    const busca = form.querySelector('.carr-busca'), semResultado = form.querySelector('.carr-sem-resultado');
+    function filtrarItens() {
+      const termo = semAcento(busca.value.trim()), atual = sel.value;
+      const achadas = todas.filter(o => !termo || semAcento(o.textContent).includes(termo));
+      sel.replaceChildren(...achadas);
+      const escolhida = achadas.find(o => o.value === atual && !o.disabled) || achadas.find(o => !o.disabled) || achadas[0];
+      if (escolhida) escolhida.selected = true;
+      semResultado.hidden = achadas.length > 0;
+      ajustarMax();
+    }
+    busca.addEventListener('input', filtrarItens);
+    busca.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); qtd.focus(); } });
+    form.querySelector('.carr-add').addEventListener('click', () => { if (busca.value) { busca.value = ''; filtrarItens(); } });
     if (url) { inicio.addEventListener('change', atualizarPeriodo); fim.addEventListener('change', atualizarPeriodo); atualizarPeriodo(); }
     if (sel.selectedOptions[0]?.disabled) { const livre = [...sel.options].find(o => !o.disabled); if (livre) livre.selected = true; }
     ajustarMax(); desenhar();
