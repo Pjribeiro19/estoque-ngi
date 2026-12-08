@@ -62,7 +62,7 @@ COOKIE_SEGURO = bool(os.environ.get("RENDER"))
 
 # Versão do CSS: troque o número quando mudar o visual, para o navegador
 # baixar o arquivo novo em vez de usar o guardado.
-VERSAO_ESTILO = "3"
+VERSAO_ESTILO = "4"
 
 app = Flask(__name__)
 # O Render fica na frente do Flask (proxy): isso faz o Flask enxergar o
@@ -841,7 +841,7 @@ def menu_do_usuario(usuario):
 
 def contar_pendentes():
     try:
-        return int(consultar_um("SELECT COUNT(*) AS total FROM solicitacoes_almoxarifado WHERE status = 'PENDENTE';")["total"])
+        return int(consultar_um("SELECT COUNT(DISTINCT COALESCE(lote_id, id::text)) AS total FROM solicitacoes_almoxarifado WHERE status = 'PENDENTE';")["total"])
     except Exception:
         db().rollback()
         return 0
@@ -2215,6 +2215,23 @@ def formatar_solicitacoes(linhas):
     return com_busca(linhas, "id", "item_nome", "solicitante_nome", "coordenacao", "status", "tipo_visual")
 
 
+def agrupar_pedidos(linhas):
+    """Junta os itens enviados no mesmo carrinho (mesmo lote) em um único pedido."""
+    pedidos, por_lote = [], {}
+    for s in sorted(linhas, key=lambda x: x["id"]):
+        chave = s.get("lote_id") or f"sol-{s['id']}"
+        if chave not in por_lote:
+            por_lote[chave] = dict(s, itens=[], _busca="")
+            pedidos.append(por_lote[chave])
+        por_lote[chave]["itens"].append(s)
+    for p in pedidos:
+        p["data_curta"] = converter_para_horario_br(p["data_solicitacao"]).strftime("%d/%m %H:%M") if p.get("data_solicitacao") else "-"
+        p["_busca"] = " ".join(str(v) for v in [p["id"], p["solicitante_nome"], p["coordenacao"], p["tipo_visual"]]
+                               + [i["item_nome"] for i in p["itens"]] if v)
+    pedidos.sort(key=lambda p: p["itens"][-1]["id"], reverse=True)   # o número cresce com o tempo: mais recentes primeiro
+    return pedidos
+
+
 @app.route("/solicitacoes")
 @login_obrigatorio(somente_admin=True)
 def solicitacoes():
@@ -2222,9 +2239,10 @@ def solicitacoes():
     aba = request.args.get("aba", "pendentes")
     pendentes = formatar_solicitacoes(consultar(
         "SELECT * FROM solicitacoes_almoxarifado WHERE status = 'PENDENTE' ORDER BY data_solicitacao DESC, id DESC;"))
-    indicadores = [("Pendentes", len(pendentes), "notifications"),
-                   ("Materiais", sum(1 for s in pendentes if s["tipo_visual"] == "Material"), "inventory_2"),
-                   ("Livros e empréstimos", sum(1 for s in pendentes if s["tipo_visual"] != "Material"), "menu_book")]
+    pedidos = agrupar_pedidos(pendentes)
+    indicadores = [("Pedidos pendentes", len(pedidos), "notifications"),
+                   ("Materiais", sum(1 for p in pedidos if p["tipo_visual"] == "Material"), "inventory_2"),
+                   ("Livros e empréstimos", sum(1 for p in pedidos if p["tipo_visual"] != "Material"), "menu_book")]
     dados = {}
     if aba == "historico":
         dados["historico"] = formatar_solicitacoes(consultar(
@@ -2232,29 +2250,45 @@ def solicitacoes():
     else:
         aba = "pendentes"
         escolhida = ler_int(request.args.get("id"), None)
-        selecionada = next((s for s in pendentes if s["id"] == escolhida), pendentes[0] if pendentes else None)
+        selecionada = next((p for p in pedidos if any(i["id"] == escolhida for i in p["itens"])), pedidos[0] if pedidos else None)
         if selecionada:
-            dados["detalhe"] = detalhe_solicitacao(selecionada)
+            for item in selecionada["itens"]:
+                item["detalhe"] = detalhe_solicitacao(item)
+                saldo = item["detalhe"]["saldo"]
+                item["falta"] = saldo is None or saldo < int(item["quantidade"])
+            selecionada["rotulo_saldo"] = "livres no período" if selecionada["tipo"] == "EMPRESTIMO" else "em estoque"
             if selecionada.get("data_aceite_termo"):
                 selecionada["aceite_em"] = converter_para_horario_br(selecionada["data_aceite_termo"]).strftime("%d/%m/%Y %H:%M")
         dados["selecionada"] = selecionada
-    return render_template("solicitacoes.html", titulo="Solicitações", aba=aba, pendentes=pendentes, indicadores=indicadores,
-                           coordenacoes_pendentes=sorted({s["coordenacao"] for s in pendentes if s["coordenacao"]}),
+    return render_template("solicitacoes.html", titulo="Solicitações", aba=aba, pendentes=pedidos, indicadores=indicadores,
+                           coordenacoes_pendentes=sorted({p["coordenacao"] for p in pedidos if p["coordenacao"]}),
                            colunas_historico=COLUNAS_HISTORICO_SOLICITACOES, **dados)
 
 
 @app.route("/solicitacoes/<int:sol_id>/decidir", methods=["POST"])
 @login_obrigatorio(somente_admin=True)
 def decidir_solicitacao(sol_id):
+    """Aprova ou rejeita o pedido inteiro (todos os itens do mesmo carrinho).
+    Se faltar estoque de qualquer item, nada é aprovado e o sistema diz qual item falta."""
     usuario = usuario_atual()
     acao, justificativa = request.form.get("acao"), request.form.get("justificativa", "").strip()
     voltar = lambda: redirect(url_for("solicitacoes", id=sol_id))
-    sol = consultar_um("SELECT * FROM solicitacoes_almoxarifado WHERE id = %s FOR UPDATE;", (sol_id,))
-    if not sol or sol["status"] != "PENDENTE":
+    base = consultar_um("SELECT id, lote_id FROM solicitacoes_almoxarifado WHERE id = %s;", (sol_id,))
+    itens = []
+    if base:
+        if base["lote_id"]:
+            itens = consultar("""SELECT * FROM solicitacoes_almoxarifado WHERE lote_id = %s AND status = 'PENDENTE'
+                                 ORDER BY id FOR UPDATE;""", (base["lote_id"],))
+        else:
+            itens = consultar("SELECT * FROM solicitacoes_almoxarifado WHERE id = %s AND status = 'PENDENTE' FOR UPDATE;", (sol_id,))
+    if not itens:
         db().rollback()
         flash("Esta solicitação já foi decidida (talvez por outra pessoa).", "aviso")
         return redirect(url_for("solicitacoes"))
-    nome_html, item_html = html.escape(sol["solicitante_nome"] or ""), html.escape(sol["item_nome"] or "")
+    primeiro = itens[0]
+    nome_html = html.escape(primeiro["solicitante_nome"] or "")
+    lista_html = "<ul>" + "".join(f"<li><b>{html.escape(i['item_nome'] or '')}</b> (Quantidade: {i['quantidade']})</li>" for i in itens) + "</ul>"
+    varios = len(itens) > 1
     if acao == "rejeitar":
         if not justificativa:
             db().rollback()
@@ -2262,55 +2296,71 @@ def decidir_solicitacao(sol_id):
             guardar_retorno()
             return voltar()
         executar("""UPDATE solicitacoes_almoxarifado SET status = 'REJEITADA', data_decisao = CURRENT_TIMESTAMP, aprovador = %s,
-                    justificativa_rejeicao = %s WHERE id = %s;""", (usuario["nome"], justificativa, sol_id))
+                    justificativa_rejeicao = %s WHERE id = ANY(%s);""", (usuario["nome"], justificativa, [i["id"] for i in itens]))
         db().commit()
-        enviar_email_em_segundo_plano(sol["solicitante_email"], "Solicitação Reprovada", f"""
+        enviar_email_em_segundo_plano(primeiro["solicitante_email"], "Solicitação Reprovada", f"""
             <p>Olá, {nome_html},</p>
-            <p>Sua solicitação do item <b>{item_html}</b> (Quantidade: {sol['quantidade']}) foi <b>reprovada</b>.</p>
+            <p>Sua solicitação foi <b>reprovada</b>. {'Itens do pedido:' if varios else 'Item:'}</p>{lista_html}
             <p><b>Justificativa:</b> {html.escape(justificativa)}</p>
             <p>Atenciosamente,<br>Gestão de Almoxarifado NGI Carajás</p>""")
-        flash("Solicitação rejeitada e usuário notificado por e-mail!", "aviso")
+        flash(f"Pedido rejeitado ({len(itens)} itens) e usuário notificado por e-mail!" if varios
+              else "Solicitação rejeitada e usuário notificado por e-mail!", "aviso")
         return redirect(url_for("solicitacoes"))
     if acao != "aprovar":
         db().rollback()
         return voltar()
-    if sol["tipo"] == "MATERIAL":
-        try:
-            registrar_saida(sol.get("origem_estoque"), sol["referencia_codigo"], int(sol["quantidade"]), hoje(),
-                            sol["solicitante_nome"], sol["coordenacao"])
-        except ValueError:
-            db().rollback()
-            flash("Saldo insuficiente em estoque para aprovar esta solicitação.", "erro")
-            return voltar()
-        assunto, texto = "Solicitação de Material Aprovada", "<p>O material já está disponível para retirada no Almoxarifado.</p>"
-        mensagem = "Solicitação aprovada e usuário notificado por e-mail!"
-    else:
-        item_id = ler_int(sol["referencia_codigo"], None)
-        # Trava o item: duas aprovações ao mesmo tempo não reservam a mesma unidade.
-        item = consultar_um("SELECT id FROM emprestimo_itens WHERE id = %s FOR UPDATE;", (item_id,))
-        retirada = sol["data_retirada"] or hoje()
-        prevista = sol["data_prevista"]
-        livre = livres_no_periodo(retirada, max(retirada, prevista)).get(item_id, 0) if item and prevista else 0
-        if not item or livre < int(sol["quantidade"]):
-            db().rollback()
-            periodo = texto_periodo(retirada, prevista) if prevista else "período não informado"
-            flash(f"Não há unidades livres suficientes em {periodo} (livres: {livre}). O item já está reservado nesse período.", "erro")
-            return voltar()
-        executar("""INSERT INTO emprestimo_registros (item_id, item_nome, quantidade, pessoa, coordenacao, data_retirada, data_prevista, status, email_pessoa)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, 'EMPRESTADO', %s);""",
-                 (item_id, sol["item_nome"], sol["quantidade"], sol["solicitante_nome"], sol["coordenacao"], retirada, prevista, sol["solicitante_email"]))
+    emprestimo = False
+    for sol in itens:
+        if sol["tipo"] == "MATERIAL":
+            try:
+                registrar_saida(sol.get("origem_estoque"), sol["referencia_codigo"], int(sol["quantidade"]), hoje(),
+                                sol["solicitante_nome"], sol["coordenacao"])
+            except ValueError:
+                db().rollback()
+                flash(f"Saldo insuficiente de \"{sol['item_nome']}\" para aprovar este pedido. Nada foi aprovado: "
+                      "registre a entrada do material ou rejeite o pedido.", "erro")
+                return voltar()
+        else:
+            emprestimo = True
+            item_id = ler_int(sol["referencia_codigo"], None)
+            # Trava o item: duas aprovações ao mesmo tempo não reservam a mesma unidade.
+            item = consultar_um("SELECT id FROM emprestimo_itens WHERE id = %s FOR UPDATE;", (item_id,))
+            retirada = sol["data_retirada"] or hoje()
+            prevista = sol["data_prevista"]
+            livre = livres_no_periodo(retirada, max(retirada, prevista)).get(item_id, 0) if item and prevista else 0
+            if not item or livre < int(sol["quantidade"]):
+                db().rollback()
+                periodo = texto_periodo(retirada, prevista) if prevista else "período não informado"
+                flash(f"\"{sol['item_nome']}\" não tem unidades livres suficientes em {periodo} (livres: {livre}). "
+                      "Nada foi aprovado.", "erro")
+                return voltar()
+            executar("""INSERT INTO emprestimo_registros (item_id, item_nome, quantidade, pessoa, coordenacao, data_retirada, data_prevista, status, email_pessoa)
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, 'EMPRESTADO', %s);""",
+                     (item_id, sol["item_nome"], sol["quantidade"], sol["solicitante_nome"], sol["coordenacao"], retirada, prevista, sol["solicitante_email"]))
+    if emprestimo:
         atualizar_disponivel_emprestimos()
-        assunto = "Solicitação de Empréstimo Aprovada"
-        texto = (f"<p>O item está reservado para você no período de <b>{texto_periodo(retirada, prevista)}</b> e poderá ser retirado "
-                 f"no Almoxarifado a partir de {retirada.strftime('%d/%m/%Y')}.</p>")
-        mensagem = "Empréstimo aprovado e usuário notificado por e-mail!"
-    executar("UPDATE solicitacoes_almoxarifado SET status = 'APROVADA', data_decisao = CURRENT_TIMESTAMP, aprovador = %s WHERE id = %s;",
-             (usuario["nome"], sol_id))
+    executar("UPDATE solicitacoes_almoxarifado SET status = 'APROVADA', data_decisao = CURRENT_TIMESTAMP, aprovador = %s WHERE id = ANY(%s);",
+             (usuario["nome"], [i["id"] for i in itens]))
     db().commit()
-    tipo_pedido = "solicitação de empréstimo" if sol["tipo"] == "EMPRESTIMO" else "solicitação"
-    enviar_email_em_segundo_plano(sol["solicitante_email"], assunto, f"""
+    if emprestimo:
+        retirada = primeiro["data_retirada"] or hoje()
+        assunto = "Solicitação de Empréstimo Aprovada"
+        texto = (f"<p>{'Os itens estão reservados' if varios else 'O item está reservado'} para você no período de "
+                 f"<b>{texto_periodo(retirada, primeiro['data_prevista'])}</b> e "
+                 f"{'poderão' if varios else 'poderá'} ser {'retirados' if varios else 'retirado'} no Almoxarifado "
+                 f"a partir de {retirada.strftime('%d/%m/%Y')}.</p>")
+        mensagem = "Empréstimo aprovado e usuário notificado por e-mail!"
+        tipo_pedido = "solicitação de empréstimo"
+    else:
+        assunto = "Solicitação de Material Aprovada"
+        texto = f"<p>{'Os materiais já estão disponíveis' if varios else 'O material já está disponível'} para retirada no Almoxarifado.</p>"
+        mensagem = "Solicitação aprovada e usuário notificado por e-mail!"
+        tipo_pedido = "solicitação"
+    if varios:
+        mensagem = f"Pedido aprovado ({len(itens)} itens) e usuário notificado por e-mail!"
+    enviar_email_em_segundo_plano(primeiro["solicitante_email"], assunto, f"""
         <p>Olá, {nome_html},</p>
-        <p>Sua {tipo_pedido} do item <b>{item_html}</b> (Quantidade: {sol['quantidade']}) foi <b>aprovada</b>.</p>
+        <p>Sua {tipo_pedido} foi <b>aprovada</b>. {'Itens do pedido:' if varios else 'Item:'}</p>{lista_html}
         {texto}
         <p>Atenciosamente,<br>Gestão de Almoxarifado NGI Carajás</p>""")
     flash(mensagem, "sucesso")
@@ -3156,14 +3206,33 @@ details.termo summary { padding: 12px 16px; cursor: pointer; font-weight: 600; d
 /* ---------- Solicitações: lista e detalhe lado a lado ---------- */
 .area-solicitacoes { display: grid; grid-template-columns: minmax(0, 1.8fr) minmax(300px, 1fr); gap: 18px; align-items: start; }
 .lista-sol { background: #fff; border: 1px solid #dfe7e2; border-radius: 11px; overflow: hidden; }
-.lista-sol .cab, .linha-sol { display: grid; grid-template-columns: 1.5fr 1.6fr .9fr .9fr; gap: 10px; padding: 11px 14px; align-items: center; }
+.lista-sol .cab, .linha-sol { display: grid; grid-template-columns: minmax(0, 1.6fr) minmax(0, 1.6fr) 104px 92px; gap: 12px; padding: 0 14px; align-items: center; }
+.lista-sol .cab { padding-top: 10px; padding-bottom: 10px; }
+.rolar-sol { max-height: max(300px, calc(100vh - 480px)); overflow-y: auto; }
+.detalhe-sol form { margin-top: 14px; }
+.rolar-sol table { width: 100%; border-collapse: collapse; }
+.rolar-sol td { padding: 0; }
+.linha-sol { height: 44px; }
+.linha-sol .quem { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
+.linha-sol .quem strong, .linha-sol .oque { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.linha-sol .quem small { flex: none; }
+.linha-sol .mais { font-style: normal; color: var(--verde); font-weight: 700; font-size: 11px; background: var(--verde-claro); padding: 1px 6px; border-radius: 10px; }
+.linha-sol .quando { color: #6a7b73; font-size: 12px; white-space: nowrap; }
+.itens-sol { border: 1px solid #e1e8e3; border-radius: 9px; margin-top: 8px; max-height: 260px; overflow-y: auto; }
+.itens-sol div { display: flex; justify-content: space-between; gap: 10px; padding: 8px 10px; border-bottom: 1px solid #eef2ef; font-size: 13px; }
+.itens-sol div:last-child { border-bottom: 0; }
+.itens-sol div > span:last-child { white-space: nowrap; }
+.itens-sol small { color: #6a7b73; }
+.itens-sol .falta { background: var(--vermelho-claro); }
+.itens-sol .falta small { color: var(--vermelho); font-weight: 700; }
+.alerta-falta { color: var(--vermelho); display: flex; gap: 6px; align-items: center; margin-top: 8px; }
 .lista-sol .cab { background: #f8faf9; border-bottom: 1px solid #e4ebe6; font-size: 12px; font-weight: 700; color: #55675d; }
 .linha-sol { border-bottom: 1px solid #edf1ee; border-left: 3px solid transparent; text-decoration: none; color: #354d41; font-size: 13px; }
 .linha-sol:hover { background: #f6faf7; }
 .linha-sol.ativa { background: #edf6f0; border-left-color: var(--verde); }
-.linha-sol strong { color: #244335; display: block; }
+.linha-sol strong { color: #244335; }
 .linha-sol small { color: #6a7b73; }
-.detalhe-sol { background: #fff; border: 1px solid #dfe7e2; border-radius: 11px; padding: 20px; position: sticky; top: 20px; }
+.detalhe-sol { background: #fff; border: 1px solid #dfe7e2; border-radius: 11px; padding: 20px; position: sticky; top: 20px; min-width: 0; }
 .detalhe-sol .num { display: flex; align-items: center; gap: 12px; margin-bottom: 12px; }
 .detalhe-sol .num strong { font-size: 28px; color: #182e23; }
 .detalhe-sol .pessoa { font-weight: 700; font-size: 14px; color: #213d2c; }
@@ -3217,7 +3286,9 @@ details.termo summary { padding: 12px 16px; cursor: pointer; font-weight: 600; d
 @media (max-width: 640px) {
   .grade, .grade.tres, .linha-add, .barra-catalogo { grid-template-columns: 1fr; }
   .mini-indicadores, .mini-indicadores.tres, .resumo-devolucao { grid-template-columns: 1fr; }
-  .lista-sol .cab, .linha-sol { grid-template-columns: 1.4fr 1.4fr .9fr; }
+  .lista-sol .cab, .linha-sol { grid-template-columns: minmax(0, 1.4fr) minmax(0, 1.2fr) 96px; }
+  .rolar-sol { max-height: 420px; }
+  .linha-sol .quem small { display: none; }
   .lista-sol .cab span:nth-child(4), .linha-sol > span:nth-child(4) { display: none; }
   .kpis-escuros, .kpis-escuros.dois { grid-template-columns: 1fr; }
   .grade-cartoes { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
@@ -4126,18 +4197,20 @@ TEMPLATES["solicitacoes.html"] = r"""{% extends "layout.html" %}
     </div>
     <div class="lista-sol">
       <div class="cab"><span>Pedido / solicitante</span><span>Item solicitado</span><span>Tipo</span><span>Data</span></div>
-      <table id="lista-sol" style="width:100%;border-collapse:collapse"><tbody>
-      {% for s in pendentes %}<tr data-busca="{{ s._busca }}" data-tipo="{{ s.tipo_visual }}" data-coord="{{ s.coordenacao or '' }}"><td style="padding:0">
-        <a class="linha-sol {{ 'ativa' if selecionada and s.id == selecionada.id }}" href="{{ url_for('solicitacoes', id=s.id) }}">
-          <span><strong>{{ s.id }} · {{ s.solicitante_nome }}</strong><small>{{ s.coordenacao or '-' }}</small></span>
-          <span>{{ s.item_nome }} <small>(Qtd: {{ s.quantidade }})</small></span>
-          <span><span class="selo-status {{ {'Material': 'ok', 'Livro': 'info', 'Empréstimo': 'roxo'}[s.tipo_visual] }}">{{ s.tipo_visual }}</span></span>
-          <span><small>{{ s.solicitado_em }}</small></span>
+      <div class="rolar-sol">
+      <table id="lista-sol" data-rotulo="pedido" data-rotulo-plural="pedidos"><tbody>
+      {% for p in pendentes %}<tr data-busca="{{ p._busca }}" data-tipo="{{ p.tipo_visual }}" data-coord="{{ p.coordenacao or '' }}"><td>
+        <a class="linha-sol {{ 'ativa' if selecionada and p.id == selecionada.id }}" href="{{ url_for('solicitacoes', id=p.id) }}">
+          <span class="quem"><strong>{{ p.id }} · {{ p.solicitante_nome }}</strong><small>{{ p.coordenacao or '-' }}</small></span>
+          <span class="oque">{{ p.itens[0].item_nome }}{% if p.itens|length > 1 %} <em class="mais">+{{ p.itens|length - 1 }}</em>{% endif %}</span>
+          <span><span class="selo-status {{ {'Material': 'ok', 'Livro': 'info', 'Empréstimo': 'roxo'}[p.tipo_visual] }}">{{ p.tipo_visual }}</span></span>
+          <span class="quando">{{ p.data_curta }}</span>
         </a></td></tr>{% endfor %}
       </tbody></table>
       <div class="vazio" hidden>Nenhuma solicitação encontrada com esses filtros.</div>
+      </div>
     </div>
-    <div class="tabela-rodape"><span data-contador="lista-sol">{{ pendentes|length }} solicitações</span></div>
+    <div class="tabela-rodape"><span data-contador="lista-sol">{{ pendentes|length }} {{ 'pedido' if pendentes|length == 1 else 'pedidos' }}</span></div>
   </div>
   {% if selecionada %}{% set s = selecionada %}
   <aside class="detalhe-sol">
@@ -4145,24 +4218,22 @@ TEMPLATES["solicitacoes.html"] = r"""{% extends "layout.html" %}
     <div class="pessoa">{{ s.solicitante_nome }}</div>
     <div class="meta">Coordenação: {{ s.coordenacao or '—' }}<br>Solicitado em {{ s.solicitado_em }}<br>{{ s.solicitante_email }}</div>
     <hr>
-    <div class="rotulo">{{ s.tipo_visual }} solicitado</div>
-    <div class="item">{{ s.item_nome }}</div>
-    <div class="qtds">
-      <div><small>Quantidade solicitada</small><strong>{{ s.quantidade }} unidade{{ 's' if s.quantidade != 1 }}</strong></div>
-      <div><small>{{ detalhe.rotulo_saldo }}</small><strong>{% if detalhe.saldo is none %}Item não encontrado{% else %}{{ detalhe.saldo }} unidade{{ 's' if detalhe.saldo != 1 }}{% endif %}</strong></div>
+    <div class="rotulo">{{ 'Itens do pedido' if s.itens|length > 1 else s.tipo_visual ~ ' solicitado' }} ({{ s.itens|length }})</div>
+    <div class="itens-sol">
+      {% for i in s.itens %}<div class="{{ 'falta' if i.falta }}"><span>{{ i.item_nome }}</span>
+        <span><b>{{ i.quantidade }}</b> <small>· {% if i.detalhe.saldo is none %}item não encontrado{% else %}{{ i.detalhe.saldo }} {{ s.rotulo_saldo }}{% endif %}</small></span></div>{% endfor %}
     </div>
+    {% if s.itens|selectattr('falta')|list %}<p class="nota alerta-falta">{{ icone('warning') }} Falta saldo para aprovar. Registre a entrada do material ou rejeite o pedido.</p>{% endif %}
     {% if s.tipo == 'EMPRESTIMO' %}
-      <div class="nota-sol"><b>Retirada:</b> {{ s.data_retirada|data_br }}<br><b>Devolução prevista:</b> {{ s.data_prevista|data_br }}</div>
+      <div class="nota-sol"><b>Retirada:</b> {{ s.data_retirada|data_br }} · <b>Devolução prevista:</b> {{ s.data_prevista|data_br }}</div>
       {% if s.termo_aceito and s.aceite_em %}<div class="nota-sol">Termo de Responsabilidade aceito em {{ s.aceite_em }}</div>{% endif %}
     {% endif %}
     {% if s.atividade_associada %}<div class="nota-sol"><b>Atividade associada:</b> {{ s.atividade_associada }}</div>{% endif %}
     {% if s.observacao %}<div class="nota-sol"><b>Observações do solicitante:</b> {{ s.observacao }}</div>{% endif %}
-    {% if detalhe.foto %}<img src="{{ detalhe.foto }}" alt="Foto do item">{% endif %}
-    <p class="nota" style="margin-top:12px">Confira o item e a quantidade antes de aprovar.</p>
-    <hr>
+    {% if s.itens|length == 1 and s.itens[0].detalhe.foto %}<img src="{{ s.itens[0].detalhe.foto }}" alt="Foto do item">{% endif %}
     <form method="post" action="{{ url_for('decidir_solicitacao', sol_id=s.id) }}">{{ csrf() }}
       <div class="campo"><label>Justificativa (obrigatória para rejeitar)</label><textarea name="justificativa" placeholder="Informe o motivo caso precise rejeitar...">{{ retorno('justificativa') }}</textarea></div>
-      <div class="acoes-form"><button class="botao primario" name="acao" value="aprovar" style="flex:1.6">{{ icone('check_circle') }}Aprovar solicitação</button>
+      <div class="acoes-form"><button class="botao primario" name="acao" value="aprovar" style="flex:1.6">{{ icone('check_circle') }}{{ 'Aprovar pedido (' ~ s.itens|length ~ ' itens)' if s.itens|length > 1 else 'Aprovar solicitação' }}</button>
       <button class="botao perigo" name="acao" value="rejeitar" style="flex:1">{{ icone('error') }}Rejeitar</button></div>
     </form>
   </aside>
