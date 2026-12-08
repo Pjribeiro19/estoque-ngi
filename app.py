@@ -1,22 +1,3 @@
-# =============================================================================
-# SIGAL - SISTEMA DE GESTÃO DE ALMOXARIFADO NGI CARAJÁS (versão Flask)
-# =============================================================================
-# Tudo fica neste único arquivo: configuração, banco de dados, rotas e telas
-# (as telas são templates HTML guardados em textos, no fim do arquivo).
-# As imagens ficam na pasta "static" do repositório:
-#   static/favicon.png, static/logo_icmbio.webp,
-#   static/login_floresta.webp, static/logos_unidades.webp
-#
-# Como rodar no Render:
-#   Start Command: gunicorn app:app --workers 2 --threads 4 --timeout 120
-# Variáveis (as mesmas do SIGAL em Streamlit + SECRET_KEY):
-#   POSTGRES_URL, RESEND_API_KEY, RESEND_FROM_EMAIL, BACKUP_EMAILS, SECRET_KEY
-#
-# Tudo o que o SIGAL em Streamlit fazia: login, painel, estoques (geral,
-# Brigada, Pesquisa, Livros), movimentação, empréstimos com reserva por data,
-# solicitações com e-mail, relatórios, cadastros, backup diário e lembretes.
-# =============================================================================
-
 import io
 import os
 import re
