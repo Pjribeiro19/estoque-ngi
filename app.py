@@ -43,7 +43,7 @@ COOKIE_SEGURO = bool(os.environ.get("RENDER"))
 
 # Versão do CSS: troque o número quando mudar o visual, para o navegador
 # baixar o arquivo novo em vez de usar o guardado.
-VERSAO_ESTILO = "4"
+VERSAO_ESTILO = "5"
 
 app = Flask(__name__)
 # O Render fica na frente do Flask (proxy): isso faz o Flask enxergar o
@@ -3591,6 +3591,8 @@ TEMPLATES["componentes.html"] = r"""
 
 {% macro abas(lista, atual, rota) %}<nav class="abas">{% for chave, texto, desenho in lista %}<a href="{{ url_for(rota, aba=chave) }}" class="{{ 'ativa' if chave == atual }}">{{ icone(desenho) }}<span>{{ texto }}</span></a>{% endfor %}</nav>{% endmacro %}
 
+{% macro abas_pedido(ver, url_pedido, url_estoque) %}<nav class="abas"><a href="{{ url_pedido }}" data-painel-alvo="pedido" class="{{ 'ativa' if ver != 'estoque' }}">{{ icone('cart') }}<span>Fazer pedido</span></a><a href="{{ url_estoque }}" data-painel-alvo="estoque" class="{{ 'ativa' if ver == 'estoque' }}">{{ icone('inventory_2') }}<span>Consultar estoque</span></a></nav>{% endmacro %}
+
 {% macro passo(numero, texto, detalhe='') %}<div class="passo"><b>{{ numero }}</b>{{ texto }}{% if detalhe %} <small>· {{ detalhe }}</small>{% endif %}</div>{% endmacro %}
 
 {% macro aviso_info(texto) %}<div class="avisos"><div class="aviso info">{{ icone('info') }}<div>{{ texto }}</div></div></div>{% endmacro %}
@@ -3687,27 +3689,33 @@ TEMPLATES["componentes.html"] = r"""
 
 # ---------- Materiais disponíveis ----------
 TEMPLATES["materiais.html"] = r"""{% extends "layout.html" %}
-{% from "componentes.html" import cabecalho, tabela, busca, filtro, carrinho, aviso_info, opcoes_coordenacao %}
+{% from "componentes.html" import cabecalho, tabela, busca, filtro, carrinho, aviso_info, opcoes_coordenacao, abas_pedido %}
 {% block conteudo %}
 {{ cabecalho('Materiais Disponíveis no Almoxarifado', 'Consulte os itens em estoque e solicite a retirada de materiais') }}
 {% if not produtos %}{{ aviso_info('Nenhum material disponível em estoque no momento.') }}{% else %}
+{% set ver = 'estoque' if request.args.get('ver') == 'estoque' else 'pedido' %}
+{{ abas_pedido(ver, url_for('materiais'), url_for('materiais', ver='estoque')) }}
+<div data-painel="estoque" {{ 'hidden' if ver != 'estoque' }}>
 <section class="cartao">
-  <div class="cartao-titulo"><h2>Estoque disponível</h2><p>Consulte os materiais. Para pedir, use a seção "Nova solicitação" logo abaixo.</p></div>
+  <div class="cartao-titulo"><h2>Estoque disponível</h2><p>Saldo atual de cada material. Para pedir, use a aba "Fazer pedido".</p></div>
   <div class="grade filtros">{{ busca('tabela-materiais', 'Buscar por nome do material ou código') }}{{ filtro('tabela-materiais', 'categoria', 'Filtrar por categoria', categorias) }}</div>
   {{ tabela('tabela-materiais', [col('codigo', 'Código', 'codigo'), col('item', 'Item'), col('quantidade', 'Quantidade', 'num'), col('categoria', 'Categoria')], produtos, 'Nenhum material encontrado com os filtros aplicados.', 'material', 'materiais') }}
 </section>
+</div>
+<div data-painel="pedido" {{ 'hidden' if ver == 'estoque' }}>
 {% call(parte) carrinho('Nova solicitação', 'Siga os 3 passos. Todos os itens do carrinho seguem juntos em um único pedido.', produtos, 'codigo', 'item', 'quantidade', 'saldo', 'codigo') %}
   <div class="grade">
     <div class="campo"><label>Coordenação</label><select name="coordenacao">{{ opcoes_coordenacao(coordenacoes, retorno('coordenacao', usuario.coordenacao)) }}</select></div>
     <div class="campo"><label>Observações (opcional)</label><input name="observacao" placeholder="Ex.: retirar na quinta pela manhã" value="{{ retorno('observacao') }}"></div>
   </div>
 {% endcall %}
+</div>
 {% endif %}
 {% endblock %}"""
 
 # ---------- Brigada e Pesquisa ----------
 TEMPLATES["setor.html"] = r"""{% extends "layout.html" %}
-{% from "componentes.html" import cabecalho, abas as nav_abas, tabela, busca, filtro, carrinho, aviso_info, csrf, form_entrada, form_saida, opcoes_coordenacao %}
+{% from "componentes.html" import cabecalho, abas as nav_abas, tabela, busca, filtro, carrinho, aviso_info, csrf, form_entrada, form_saida, opcoes_coordenacao, abas_pedido %}
 {% block conteudo %}
 {{ cabecalho(cfg.titulo, cfg.subtitulo) }}
 {% if usuario.admin %}{{ nav_abas(abas, aba, chave) }}{% endif %}
@@ -3725,16 +3733,20 @@ TEMPLATES["setor.html"] = r"""{% extends "layout.html" %}
 {% elif aba == 'solicitar' %}
 {% if usuario.admin %}<p class="nota">Sua solicitação seguirá o fluxo normal de aprovação, como qualquer outra.</p>{% endif %}
 {% if not disponiveis %}{{ aviso_info('Nenhum material disponível no ' ~ cfg.nome_estoque ~ ' no momento.') }}{% else %}
-{% if not usuario.admin %}
+{% set ver = 'estoque' if (not usuario.admin and request.args.get('ver') == 'estoque') else 'pedido' %}
+{% if not usuario.admin %}{{ abas_pedido(ver, url_for(request.endpoint), url_for(request.endpoint, ver='estoque')) }}{% endif %}
+{% if not usuario.admin %}<div data-painel="estoque" {{ 'hidden' if ver != 'estoque' }}>
 <section class="cartao">
-  <div class="cartao-titulo"><h2>Materiais disponíveis</h2><p>Consulte o saldo. Para pedir, use a seção logo abaixo.</p></div>
+  <div class="cartao-titulo"><h2>Materiais disponíveis</h2><p>Saldo atual de cada material. Para pedir, use a aba "Fazer pedido".</p></div>
   <div class="grade filtros">{{ busca('tabela-setor-disp', 'Buscar por nome do material ou código') }}</div>
   {{ tabela('tabela-setor-disp', colunas, disponiveis, rotulo='material', rotulo_plural='materiais') }}
 </section>
-{% endif %}
+</div>{% endif %}
+<div data-painel="pedido" {{ 'hidden' if ver == 'estoque' }}>
 {% call(parte) carrinho(cfg.titulo_pedido, 'Siga os 3 passos. Todos os itens do carrinho seguem juntos em um único pedido.', disponiveis, 'codigo', 'item', 'quantidade', 'saldo', 'codigo', aba, texto_final='Adicione uma observação, se precisar, e envie') %}
   <div class="campo"><label>Observações (opcional)</label><input name="observacao" placeholder="{{ cfg.exemplo_observacao }}" value="{{ retorno('observacao') }}"></div>
 {% endcall %}
+</div>
 {% endif %}
 
 {% elif aba == 'cadastrar' %}
@@ -4608,6 +4620,14 @@ JS_SIGAL = r"""
   document.querySelectorAll('form[method=post]').forEach(f => f.addEventListener('submit', e => {
     if (e.defaultPrevented) return;
     setTimeout(() => f.querySelectorAll('button').forEach(b => b.disabled = true), 0);
+  }));
+
+  // Abas Fazer pedido / Consultar estoque: troca na hora, sem recarregar (o carrinho continua montado).
+  document.querySelectorAll('[data-painel-alvo]').forEach(a => a.addEventListener('click', e => {
+    e.preventDefault();
+    document.querySelectorAll('[data-painel]').forEach(p => p.hidden = p.dataset.painel !== a.dataset.painelAlvo);
+    document.querySelectorAll('[data-painel-alvo]').forEach(o => o.classList.toggle('ativa', o === a));
+    history.replaceState(null, '', a.href);
   }));
 
   // Menu lateral no celular: fecha ao escolher uma tela.
