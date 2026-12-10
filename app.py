@@ -43,7 +43,7 @@ COOKIE_SEGURO = bool(os.environ.get("RENDER"))
 
 # Versão do CSS: troque o número quando mudar o visual, para o navegador
 # baixar o arquivo novo em vez de usar o guardado.
-VERSAO_ESTILO = "5"
+VERSAO_ESTILO = "6"
 
 app = Flask(__name__)
 # O Render fica na frente do Flask (proxy): isso faz o Flask enxergar o
@@ -897,6 +897,7 @@ ICONES = {
     "menu": '<path d="M4 6h16M4 12h16M4 18h16"/>',
     "check_circle": '<circle cx="12" cy="12" r="9"/><path d="m8 12 3 3 5-6"/>',
     "error": '<circle cx="12" cy="12" r="9"/><path d="M12 7v6M12 16.5v.5"/>',
+    "chevron_right": '<path d="m9 6 6 6-6 6"/>',
     "warning": '<path d="m10.3 4-8 14a2 2 0 0 0 1.7 3h16a2 2 0 0 0 1.7-3l-8-14a2 2 0 0 0-3.4 0Z"/><path d="M12 9v4m0 4h.01"/>',
     "info": '<circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7.5v.5"/>',
     "key": '<circle cx="8" cy="15" r="4"/><path d="m11 12 9-9M17 6l3 3M15 8l2 2"/>',
@@ -1111,7 +1112,7 @@ def painel():
         "movimentacoes": total_movimentacoes,
     }
     return render_template("painel.html", produtos=produtos, categorias=categorias, indicadores=indicadores,
-                           titulo="Painel Geral")
+                           filtro=request.args.get("filtro", ""), titulo="Painel Geral")
 
 
 # =============================================================================
@@ -2868,6 +2869,14 @@ def erro_interno(erro):
 # =============================================================================
 CSS_SIGAL = r"""
 [hidden] { display: none !important; }
+a.indicador.clicavel { text-decoration: none; color: inherit; cursor: pointer; transition: border-color .15s, box-shadow .15s; }
+a.indicador.clicavel:hover { border-color: #e3a1a9; box-shadow: 0 4px 14px -8px rgba(186, 52, 69, .45); }
+a.indicador.clicavel.ativo { border-color: #ba3445; box-shadow: inset 0 0 0 1px #ba3445; }
+.indicador-link { display: inline-flex; align-items: center; gap: 2px; margin-top: 4px; font-size: 12.5px; font-weight: 700; color: #ba3445; }
+.indicador-link svg { width: 14px; height: 14px; }
+.filtro-ativo { display: flex; align-items: center; gap: 8px; background: #fdf0f1; border: 1px solid #f0c3c8; color: #8f2232; border-radius: 9px; padding: 9px 12px; margin-bottom: 14px; font-size: 14px; }
+.filtro-ativo svg { width: 18px; height: 18px; flex: none; }
+.filtro-ativo a { margin-left: auto; font-weight: 700; color: #8f2232; white-space: nowrap; }
 :root {
   --verde: #147746; --verde-escuro: #0d6036; --verde-claro: #e9f4ee;
   --menu: #092e24; --menu-hover: #164335; --menu-ativo: #194b38; --menu-linha: #2c5a49;
@@ -3483,10 +3492,11 @@ TEMPLATES["painel.html"] = r"""{% extends "layout.html" %}
     <div><div class="indicador-rotulo">Itens cadastrados</div><div class="indicador-valor">{{ indicadores.itens|numero }}</div></div>
   </div>
   {% set alerta = 'alerta' if indicadores.esgotados > 0 else '' %}
-  <div class="indicador">
+  <a class="indicador clicavel {{ 'ativo' if filtro == 'esgotados' }}" id="ver-esgotados" href="{{ url_for('painel', filtro='esgotados') }}#tabela-estoque" title="Ver os produtos sem estoque">
     <div class="indicador-icone {{ alerta }}" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m10.3 4-8 14a2 2 0 0 0 1.7 3h16a2 2 0 0 0 1.7-3l-8-14a2 2 0 0 0-3.4 0Z"/><path d="M12 9v4m0 4h.01"/></svg></div>
-    <div><div class="indicador-rotulo">Produtos esgotados</div><div class="indicador-valor {{ alerta }}">{{ indicadores.esgotados|numero }}</div></div>
-  </div>
+    <div><div class="indicador-rotulo">Produtos esgotados</div><div class="indicador-valor {{ alerta }}">{{ indicadores.esgotados|numero }}</div>
+      {% if indicadores.esgotados %}<div class="indicador-link">Ver itens {{ icone('chevron_right') }}</div>{% endif %}</div>
+  </a>
   <div class="indicador">
     <div class="indicador-icone mov" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M7 20V4m-5 5 5-5 5 5M17 4v16m-5-5 5 5 5-5"/></svg></div>
     <div><div class="indicador-rotulo">Movimentações realizadas</div><div class="indicador-valor">{{ indicadores.movimentacoes|numero }}</div></div>
@@ -3495,6 +3505,8 @@ TEMPLATES["painel.html"] = r"""{% extends "layout.html" %}
 
 <section class="cartao">
   <div class="cartao-titulo"><h2>Controle de estoque</h2><p>Consulte os materiais cadastrados</p></div>
+  <div class="filtro-ativo" id="filtro-esgotados" {{ 'hidden' if filtro != 'esgotados' }}>{{ icone('warning') }}<span>Mostrando só os <b>produtos esgotados</b> (saldo zero).</span>
+    <a href="{{ url_for('painel') }}" id="limpar-esgotados">Mostrar todos</a></div>
   <div class="campos duas" style="margin-bottom:16px">
     <div class="campo"><label for="busca">Buscar por nome do material ou código</label>
       <input id="busca" type="search" placeholder="Digite o termo para pesquisar..." autocomplete="off"></div>
@@ -3513,7 +3525,7 @@ TEMPLATES["painel.html"] = r"""{% extends "layout.html" %}
       </tr></thead>
       <tbody>
       {% for p in produtos %}
-        <tr class="{{ 'zerado' if p.quantidade|int == 0 }}" data-busca="{{ (p.codigo ~ ' ' ~ p.item)|lower }}" data-categoria="{{ p.categoria or '' }}">
+        <tr class="{{ 'zerado' if p.quantidade|int == 0 }}" data-zerado="{{ '1' if p.quantidade|int == 0 else '0' }}" data-busca="{{ (p.codigo ~ ' ' ~ p.item)|lower }}" data-categoria="{{ p.categoria or '' }}">
           <td class="codigo" data-valor="{{ p.codigo }}">{{ p.codigo }}</td>
           <td data-valor="{{ p.item }}">{{ p.item }}</td>
           <td class="num" data-valor="{{ p.quantidade }}">{{ p.quantidade|numero }}</td>
@@ -3539,13 +3551,15 @@ TEMPLATES["painel.html"] = r"""{% extends "layout.html" %}
   const busca = document.getElementById('busca'), categoria = document.getElementById('categoria');
   const corpo = document.querySelector('#tabela-estoque tbody'), linhas = Array.from(corpo.rows);
   const contador = document.getElementById('contador'), semResultado = document.getElementById('sem-resultado');
+  const cartao = document.getElementById('ver-esgotados'), aviso = document.getElementById('filtro-esgotados');
+  let soEsgotados = !aviso.hidden;
   function semAcento(t) { return t.normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase(); }
   linhas.forEach(l => l.dataset.buscaLimpa = semAcento(l.dataset.busca));
   function filtrar() {
     const termo = semAcento(busca.value.trim()), cat = categoria.value;
     let visiveis = 0;
     linhas.forEach(l => {
-      const ok = (!termo || l.dataset.buscaLimpa.includes(termo)) && (!cat || l.dataset.categoria === cat);
+      const ok = (!termo || l.dataset.buscaLimpa.includes(termo)) && (!cat || l.dataset.categoria === cat) && (!soEsgotados || l.dataset.zerado === '1');
       l.hidden = !ok; if (ok) visiveis++;
     });
     contador.textContent = visiveis + (visiveis === 1 ? ' material' : ' materiais');
@@ -3553,6 +3567,18 @@ TEMPLATES["painel.html"] = r"""{% extends "layout.html" %}
   }
   busca.addEventListener('input', filtrar);
   categoria.addEventListener('change', filtrar);
+  // Cartão "Produtos esgotados": liga/desliga o filtro sem recarregar a página.
+  function esgotados(ligar) {
+    soEsgotados = ligar; aviso.hidden = !ligar; cartao.classList.toggle('ativo', ligar);
+    history.replaceState(null, '', ligar ? cartao.href.split('#')[0] : document.getElementById('limpar-esgotados').href);
+    filtrar();
+  }
+  cartao.addEventListener('click', e => {
+    e.preventDefault(); esgotados(!soEsgotados);
+    if (soEsgotados) document.querySelector('#tabela-estoque').closest('.cartao').scrollIntoView({ behavior: 'smooth', block: 'start' });
+  });
+  document.getElementById('limpar-esgotados').addEventListener('click', e => { e.preventDefault(); esgotados(false); });
+  if (soEsgotados) filtrar();
   // Clique no título da coluna ordena (clique de novo inverte).
   document.querySelectorAll('#tabela-estoque th').forEach((th, i) => {
     th.addEventListener('click', () => {
